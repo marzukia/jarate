@@ -308,13 +308,13 @@ export function buildInteractionHandler(
   botToken: string,
 ): (d: any) => Promise<void> {
   return async (d: any) => {
-    // MESSAGE_COMPONENT (button/select) events: type 3 per the current
-    // Discord spec (it was 4 in the old numbering). The PAT vault
-    // (gutted 2026-10-17) was the only component producer — drop them
-    // before the command path (the
-    // gateway branch calls this handler un-awaited inside a sync-only
-    // try/catch; a reply here would need an ack the tap never gets).
-    if (d?.type === 3) return;
+    // Interactions the bridge does not OWN drop here, before the channel
+    // check: 3 MESSAGE_COMPONENT (this handler runs un-awaited inside a
+    // sync-only try/catch — a reply would need an ack the tap never
+    // gets), 4 AUTOCOMPLETE, and 5 MODAL_SUBMIT (#388: only type 3 was
+    // dropped, so hall-monitor's hm_plan_note_modal submit fell through
+    // to the channel check and got "use me in #<channel>").
+    if (d?.type === 3 || d?.type === 4 || d?.type === 5) return;
     // Config fallback covers the pre-resolution window where no gateway
     // state exists yet (and keeps tests simple).
     const cid = getDiscordChannelId(ch.id) || ch.channel;

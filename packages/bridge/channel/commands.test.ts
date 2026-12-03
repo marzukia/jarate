@@ -791,6 +791,31 @@ describe("buildInteractionHandler (defer-first ack)", () => {
     expect(body.data.content).toBe("use me in #IntTest");
   });
 
+  test("type-5 modal submit from another channel: dropped, no response, no defer (#388)", async () => {
+    const h = buildInteractionHandler(pi, ctx, ch, "tok-i");
+    // hall-monitor's hm_plan_note_modal submit: an interaction in another
+    // channel the bridge does not own. Before #388 it fell through to the
+    // channel check and answered "use me in #IntTest".
+    await h(
+      d("", {
+        type: 5,
+        channel_id: "424242",
+        data: { custom_id: "hm_plan_note_modal", components: [] },
+      }),
+    );
+    expect(calls.length).toBe(0);
+    // same drop for the own-channel case and for autocomplete (type 4):
+    // the bridge never answers interactions it does not issue itself.
+    await h(
+      d("", {
+        type: 5,
+        data: { custom_id: "hm_plan_note_modal", components: [] },
+      }),
+    );
+    await h(d("", { type: 4, data: { name: "mode", options: [] } }));
+    expect(calls.length).toBe(0);
+  });
+
   test("native /model routes through pi.setModel; /compact through ctx.compact", async () => {
     let set: any = null;
     pi.setModel = async (m: any) => {
