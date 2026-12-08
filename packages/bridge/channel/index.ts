@@ -178,6 +178,7 @@ import {
   markTaskClaimed,
 } from "./tasks";
 import {
+  defaultHome,
   extractTodoLines,
   fit,
   isBgCallbackBody,
@@ -203,6 +204,12 @@ import {
   getDefaultChannel,
   loadChannelConfig,
 } from "./types";
+import {
+  checkUnarmedTurn,
+  formatUnarmedCard,
+  noteUnarmedCard,
+  unarmedCardAllowed,
+} from "./unarmed";
 import {
   consumeRerun,
   findSessionFile,
@@ -1521,6 +1528,9 @@ export default function (pi: ExtensionAPI) {
     action: string;
     essential: boolean;
   }[] = [];
+  // Raw bash commands per run: the un-armed-promise tripwire at run end
+  // (issue #1056) scans these for background-job markers.
+  let bashCmdsThisRun: string[] = [];
   // Live status line: one message per run, edited in place per tool call.
   let statusMsgId: string | null = null;
   let statusChannelId: string | null = null;
@@ -2475,6 +2485,12 @@ export default function (pi: ExtensionAPI) {
       action,
       essential,
     });
+    if (
+      event.toolName === "bash" &&
+      event.input &&
+      typeof event.input.command === "string"
+    )
+      bashCmdsThisRun.push(event.input.command);
     // Display gate (#38/#10): level 0 renders nothing; level 1 renders
     // essential tools only (reads, read-only bash, ... stay hidden);
     // level 2 renders every call. The edit renders the FULL working frame
@@ -2935,6 +2951,29 @@ export default function (pi: ExtensionAPI) {
       // resolves the frame's OWN channel — #84.)
       const ch = lastActiveChannel;
 
+      // Un-armed promise tripwire (issue #1056): a run that backgrounds a
+      // job with no scheduled wake and no native callback leaves a promise
+      // nothing can fire. Reads the durable stores (actually deployed),
+      // best effort — a card failure never breaks run end.
+      if (ch) {
+        try {
+          const v = checkUnarmedTurn({
+            cmds: bashCmdsThisRun,
+            home: defaultHome(),
+            runStartMs: runStartedAt,
+          });
+          if (v.hit && unarmedCardAllowed(defaultHome())) {
+            await sendDiscordMessage(ch, formatUnarmedCard(v)).catch(() => {});
+            noteUnarmedCard(defaultHome());
+          }
+        } catch (e) {
+          console.error(
+            "[unarmed] turn-end check failed:",
+            sanitizeUnknownValue(e),
+          );
+        }
+      }
+
       // SPEC B: clear the ephemeral live-text message on run end — error,
       // stop, timeout, or a final delivered on this path instead of
       // message_end. Before the re-wake below: the next run's turn_start
@@ -3018,6 +3057,7 @@ export default function (pi: ExtensionAPI) {
       runOpen = false;
 
       toolCallsThisTurn = [];
+      bashCmdsThisRun = [];
 
       const send = (text: string, replyTo?: string) => {
         const files = detectAttachmentFiles(text);

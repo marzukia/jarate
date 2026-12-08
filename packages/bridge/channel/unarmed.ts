@@ -1,0 +1,132 @@
+/**
+ * Un-armed promise tripwire (hall-monitor issue #1056, the 2026-12-08
+ * jimmy 5h-dormancy incident, op ruling: "Not defect closed").
+ *
+ * A run that backgrounds a job (nohup, &, disown, screen/tmux -d,
+ * systemd-run) and neither (a) schedules a wake during the run (a row in
+ * the tasks/sleep stores with createdAt inside the run window) nor (b)
+ * rides a native callback (hall-monitor dispatch / vault plan) leaves a
+ * promise that nothing can fire. This module is the deterministic half:
+ * a marker scan over the run's raw bash commands + a deployed-wake check
+ * against the durable stores. No inference in the enforcement path.
+ *
+ * Markers are deliberately over-eager: a false-positive marker only
+ * triggers the (cheap) arm check; a false-negative is the defect this
+ * tripwire exists to close, so the pattern set is small and explicit.
+ */
+import { loadWakes } from "./sleep";
+import { loadTasks } from "./tasks";
+
+/** One matched background-job marker. */
+export interface BgMarker {
+  name: string;
+}
+
+const TOKEN_PATTERNS: [string, RegExp][] = [
+  ["nohup", /\bnohup\b/],
+  ["disown", /\bdisown\b/],
+  ["screen-dm", /\bscreen\s+-\w*d\w*m/],
+  ["tmux-d", /\btmux\s+new-session\s+-d/],
+  ["systemd-run", /\bsystemd-run\b/],
+];
+
+/**
+ * True when a line carries a bare background `&`: preceded by line start /
+ * whitespace / `;` / `(` and NOT followed by `&` (&&), `>` (&>) or a digit
+ * (fd refs like 2>&1). A no-space form (a&b) is not a background — it is
+ * the literal char in a token.
+ */
+function hasBgAmp(cmd: string): boolean {
+  const re = /(^|[\s;(])&(?![&>])(?!\d)/;
+  return cmd.split(/\r?\n/).some((line) => re.test(line));
+}
+
+/** All background markers present in one raw bash command (deduped). */
+export function bgJobMarkers(cmd: string): BgMarker[] {
+  const names = new Set<string>();
+  for (const [name, re] of TOKEN_PATTERNS) if (re.test(cmd)) names.add(name);
+  if (hasBgAmp(cmd)) names.add("bg-&");
+  return [...names].map((name) => ({ name }));
+}
+
+/**
+ * Native-callback justify: the command talks to the hall-monitor control
+ * plane, which owns a terminal callback for the work (dispatch run wakes,
+ * plan_result/plan_verdict wakes). One such command in the run justifies
+ * the turn (conservative by design).
+ */
+export function nativelyArmed(cmd: string): boolean {
+  return /\/api\/(fleet\/dispatch|vault\/plans)/.test(cmd);
+}
+
+/**
+ * Deployed-wake check: a wake actually landed in the durable stores during
+ * the run (createdAt inside [sinceMs - 5s, now]). Reading the store — not
+ * the transcript — is the "actually deployed" half: a task/sleep tool call
+ * that errored never wrote a row and does not count.
+ */
+export function wakesDeployedSince(home: string, sinceMs: number): boolean {
+  const floor = sinceMs - 5_000;
+  for (const t of loadTasks(home)) if (t.createdAt >= floor) return true;
+  for (const w of loadWakes(home)) if (w.createdAt >= floor) return true;
+  return false;
+}
+
+export interface UnarmedVerdict {
+  hit: boolean;
+  markers: string[];
+  nativelyArmed: boolean;
+  wakeArmed: boolean;
+}
+
+/** The turn-end check: markers present, no native callback, no deployed wake. */
+export function checkUnarmedTurn(opts: {
+  cmds: string[];
+  home: string;
+  runStartMs: number;
+}): UnarmedVerdict {
+  const markers = new Set<string>();
+  let native = false;
+  for (const c of opts.cmds) {
+    for (const m of bgJobMarkers(c)) markers.add(m.name);
+    if (nativelyArmed(c)) native = true;
+  }
+  const wakeArmed =
+    markers.size > 0 && wakesDeployedSince(opts.home, opts.runStartMs);
+  return {
+    hit: markers.size > 0 && !native && !wakeArmed,
+    markers: [...markers],
+    nativelyArmed: native,
+    wakeArmed,
+  };
+}
+
+// ─── Card throttle (one card per agent per day) ───────────────────────────
+
+const CARD_TTL_MS = 24 * 60 * 60 * 1000;
+const lastCardAt = new Map<string, number>();
+
+/** True when the agent (home) may receive the card now (24h throttle). */
+export function unarmedCardAllowed(home: string, now = Date.now()): boolean {
+  const last = lastCardAt.get(home);
+  return last === undefined || now - last > CARD_TTL_MS;
+}
+
+/** Record a posted card for the throttle. */
+export function noteUnarmedCard(home: string, now = Date.now()): void {
+  lastCardAt.set(home, now);
+}
+
+/** Test seam: clear the throttle map. */
+export function __resetUnarmedThrottleForTest(): void {
+  lastCardAt.clear();
+}
+
+/** The one-line operator card body (machine-first, no fence). */
+export function formatUnarmedCard(v: UnarmedVerdict): string {
+  return (
+    `[unarmed-turn] bg job this turn (${v.markers.join(", ")}), no scheduled ` +
+    "wake, no native callback — the follow-up has nothing to fire it. " +
+    "Arm a task/sleep before ending the turn."
+  );
+}
