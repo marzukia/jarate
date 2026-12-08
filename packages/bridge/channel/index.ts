@@ -204,12 +204,7 @@ import {
   getDefaultChannel,
   loadChannelConfig,
 } from "./types";
-import {
-  checkUnarmedTurn,
-  formatUnarmedCard,
-  noteUnarmedCard,
-  unarmedCardAllowed,
-} from "./unarmed";
+import { unarmedNote, unarmedResetRun, unarmedTurnEnd } from "./unarmed";
 import {
   consumeRerun,
   findSessionFile,
@@ -1528,9 +1523,6 @@ export default function (pi: ExtensionAPI) {
     action: string;
     essential: boolean;
   }[] = [];
-  // Raw bash commands per run: the un-armed-promise tripwire at run end
-  // (issue #1056) scans these for background-job markers.
-  let bashCmdsThisRun: string[] = [];
   // Live status line: one message per run, edited in place per tool call.
   let statusMsgId: string | null = null;
   let statusChannelId: string | null = null;
@@ -2485,12 +2477,7 @@ export default function (pi: ExtensionAPI) {
       action,
       essential,
     });
-    if (
-      event.toolName === "bash" &&
-      event.input &&
-      typeof event.input.command === "string"
-    )
-      bashCmdsThisRun.push(event.input.command);
+    unarmedNote(event.toolName, event.input);
     // Display gate (#38/#10): level 0 renders nothing; level 1 renders
     // essential tools only (reads, read-only bash, ... stay hidden);
     // level 2 renders every call. The edit renders the FULL working frame
@@ -2934,52 +2921,20 @@ export default function (pi: ExtensionAPI) {
 
       // Proactive token-% gate (first shot): context at/over the handoff
       // threshold with nothing in flight → the same compact /compact runs.
-      // Deferred one macrotask like the size gate — if the re-wake run below
-      // starts before the timer fires, the gate skips (not idle). The
-      // RELIABLE shot is the agent_settled listener below (issue #85): pi
-      // clears the run-active flag (isIdle → true) only AFTER this awaited
-      // handler resolves, so on runs that await Discord I/O the timer fires
-      // while isIdle() is still false and this shot bails. A flush-started
-      // compact above already owns the op window, so the gate yields to it.
+      // Deferred one macrotask like the size gate; the RELIABLE shot is the agent_settled listener (issue #85):
+      // pi clears isIdle only AFTER this handler resolves, so on Discord-I/O runs the timer shot bails early.
+      // A flush-started compact above already owns the op window, so the gate yields to it.
       autoCompactByToken(pi, ctx);
 
-      // Capture the run's channel BEFORE the re-wake await: a second channel's
-      // inbound can arrive during that await and overwrite lastActiveChannel,
-      // which would mis-target this run's failure post and finals. The
-      // re-wake message's own run will get a fresh agent_end with its own
-      // captured channel. (The frame settle is channel-independent: the owner
-      // resolves the frame's OWN channel — #84.)
+      // Capture the run's channel BEFORE the re-wake await: a second channel's inbound can arrive
+      // during that await and overwrite lastActiveChannel (the #84 frame settle resolves its OWN channel).
       const ch = lastActiveChannel;
 
-      // Un-armed promise tripwire (issue #1056): a run that backgrounds a
-      // job with no scheduled wake and no native callback leaves a promise
-      // nothing can fire. Reads the durable stores (actually deployed),
-      // best effort — a card failure never breaks run end.
-      if (ch) {
-        try {
-          const v = checkUnarmedTurn({
-            cmds: bashCmdsThisRun,
-            home: defaultHome(),
-            runStartMs: runStartedAt,
-          });
-          if (v.hit && unarmedCardAllowed(defaultHome())) {
-            await sendDiscordMessage(ch, formatUnarmedCard(v)).catch(() => {});
-            noteUnarmedCard(defaultHome());
-          }
-        } catch (e) {
-          console.error(
-            "[unarmed] turn-end check failed:",
-            sanitizeUnknownValue(e),
-          );
-        }
-      }
+      // Un-armed promise tripwire (issue #1056): one line when a run backgrounds a job with no armed wake.
+      if (ch) await unarmedTurnEnd(ch, defaultHome(), runStartedAt);
 
-      // SPEC B: clear the ephemeral live-text message on run end — error,
-      // stop, timeout, or a final delivered on this path instead of
-      // message_end. Before the re-wake below: the next run's turn_start
-      // would otherwise reset the pointers and orphan this run's message.
-      // #84: delete it on ITS OWN channel — lastActiveChannel may have
-      // moved mid-run. Best effort — logged, never breaks the run.
+      // SPEC B: clear the ephemeral live-text message on run end (before the re-wake, whose turn_start
+      // would orphan it). #84: delete on ITS OWN channel — lastActiveChannel may have moved. Best effort.
       {
         const ltId = liveTextMsgId;
         const ltChId = liveTextChannelId;
@@ -3057,7 +3012,7 @@ export default function (pi: ExtensionAPI) {
       runOpen = false;
 
       toolCallsThisTurn = [];
-      bashCmdsThisRun = [];
+      unarmedResetRun();
 
       const send = (text: string, replyTo?: string) => {
         const files = detectAttachmentFiles(text);

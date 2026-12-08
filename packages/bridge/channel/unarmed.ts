@@ -2,20 +2,27 @@
  * Un-armed promise tripwire (hall-monitor issue #1056, the 2026-12-08
  * jimmy 5h-dormancy incident, op ruling: "Not defect closed").
  *
- * A run that backgrounds a job (nohup, &, disown, screen/tmux -d,
- * systemd-run) and neither (a) schedules a wake during the run (a row in
- * the tasks/sleep stores with createdAt inside the run window) nor (b)
- * rides a native callback (hall-monitor dispatch / vault plan) leaves a
- * promise that nothing can fire. This module is the deterministic half:
- * a marker scan over the run's raw bash commands + a deployed-wake check
- * against the durable stores. No inference in the enforcement path.
+ * A run that backgrounds a job (nohup, bare &, disown, screen/tmux -d,
+ * systemd-run, ssh -f) and neither (a) schedules a wake during the run (a
+ * row in the tasks/sleep stores with createdAt inside the run window) nor
+ * (b) files work that owns a native callback (POST to the control-plane
+ * dispatch/plan endpoints) leaves a promise that nothing can fire. This
+ * module is the deterministic half: a marker scan over the run's raw bash
+ * commands + a deployed-wake check against the durable stores. No inference
+ * in the enforcement path.
  *
- * Markers are deliberately over-eager: a false-positive marker only
- * triggers the (cheap) arm check; a false-negative is the defect this
- * tripwire exists to close, so the pattern set is small and explicit.
+ * Markers are deliberately over-eager (a false-positive marker only
+ * triggers the cheap arm check; a false-negative is the defect this
+ * tripwire exists to close). The store is per-home with one pi process per
+ * home (single-writer assumption); a fleet-pool run sharing the home can
+ * write a row inside the window and suppress a true hit - suppression
+ * direction, documented, pinned by test.
  */
+
+import { sendDiscordMessage } from "./discord";
 import { loadWakes } from "./sleep";
 import { loadTasks } from "./tasks";
+import type { ChannelConfig } from "./types";
 
 /** One matched background-job marker. */
 export interface BgMarker {
@@ -25,19 +32,20 @@ export interface BgMarker {
 const TOKEN_PATTERNS: [string, RegExp][] = [
   ["nohup", /\bnohup\b/],
   ["disown", /\bdisown\b/],
-  ["screen-dm", /\bscreen\s+-\w*d\w*m/],
-  ["tmux-d", /\btmux\s+new-session\s+-d/],
+  ["screen-dm", /\bscreen\b(?=[^\n|;&]*-[a-z]*d)(?=[^\n|;&]*-[a-z]*m)/],
+  ["tmux-d", /\btmux\s+(?:new-session|new)\b[^\n|;&]*\s-d(?:\s|$)/],
   ["systemd-run", /\bsystemd-run\b/],
+  ["ssh-f", /\bssh\s+(?:-\S+\s+)*-f\b/],
 ];
 
 /**
- * True when a line carries a bare background `&`: preceded by line start /
- * whitespace / `;` / `(` and NOT followed by `&` (&&), `>` (&>) or a digit
- * (fd refs like 2>&1). A no-space form (a&b) is not a background — it is
- * the literal char in a token.
+ * True when a line carries a bare background `&`: NOT followed by `&` (&&),
+ * `>` (&>) or a digit (fd refs like 2>&1). Bash backgrounds on an unquoted
+ * `&` regardless of what precedes it (cmd&, curl url?a=1&b=2), so no
+ * lookbehind - only the following char is the discriminator.
  */
 function hasBgAmp(cmd: string): boolean {
-  const re = /(^|[\s;(])&(?![&>])(?!\d)/;
+  const re = /(^|[^&])&(?![&>])(?!\d)/;
   return cmd.split(/\r?\n/).some((line) => re.test(line));
 }
 
@@ -49,20 +57,30 @@ export function bgJobMarkers(cmd: string): BgMarker[] {
   return [...names].map((name) => ({ name }));
 }
 
+const CP_HOST = /100\.95\.144\.25(:8001|\/)/;
+const POST_VERB =
+  /(?:-X\s*["']?(?:POST|PUT)|--request\s*=?["']?(?:POST|PUT)|\s-d\b|\s--data(?:[= ]|$)|\s--data-[A-Za-z]+\s)/;
+const FILE_PATH = /\/api\/(?:fleet\/dispatch|vault\/plans)/;
+
 /**
- * Native-callback justify: the command talks to the hall-monitor control
- * plane, which owns a terminal callback for the work (dispatch run wakes,
- * plan_result/plan_verdict wakes). One such command in the run justifies
- * the turn (conservative by design).
+ * Native-callback justify, anchored (review fix): the command must be an
+ * HTTP post (curl/wget with a POST verb or data flag) to the control-plane
+ * host on the dispatch/plan paths. GET-polling an existing plan, an echo
+ * that mentions the path, or the same path on another host do not justify.
  */
 export function nativelyArmed(cmd: string): boolean {
-  return /\/api\/(fleet\/dispatch|vault\/plans)/.test(cmd);
+  return (
+    /\b(?:curl|wget)\b/.test(cmd) &&
+    CP_HOST.test(cmd) &&
+    POST_VERB.test(cmd) &&
+    FILE_PATH.test(cmd)
+  );
 }
 
 /**
  * Deployed-wake check: a wake actually landed in the durable stores during
- * the run (createdAt inside [sinceMs - 5s, now]). Reading the store — not
- * the transcript — is the "actually deployed" half: a task/sleep tool call
+ * the run (createdAt inside [sinceMs - 5s, now]). Reading the store - not
+ * the transcript - is the "actually deployed" half: a task/sleep tool call
  * that errored never wrote a row and does not count.
  */
 export function wakesDeployedSince(home: string, sinceMs: number): boolean {
@@ -101,7 +119,26 @@ export function checkUnarmedTurn(opts: {
   };
 }
 
-// ─── Card throttle (one card per agent per day) ───────────────────────────
+// ─── Run-scoped command collection (module state, one process per home) ────
+
+let cmdsThisRun: string[] = [];
+
+/** Collect one tool call (bash commands only). Called from the bridge tool event. */
+export function unarmedNote(toolName: string, input: unknown): void {
+  if (
+    toolName === "bash" &&
+    input &&
+    typeof (input as { command?: unknown }).command === "string"
+  )
+    cmdsThisRun.push((input as { command: string }).command);
+}
+
+/** Clear the run's collected commands (run end / reset). */
+export function unarmedResetRun(): void {
+  cmdsThisRun = [];
+}
+
+// ─── Card throttle (one card per agent per day, honest on send failure) ───
 
 const CARD_TTL_MS = 24 * 60 * 60 * 1000;
 const lastCardAt = new Map<string, number>();
@@ -112,7 +149,7 @@ export function unarmedCardAllowed(home: string, now = Date.now()): boolean {
   return last === undefined || now - last > CARD_TTL_MS;
 }
 
-/** Record a posted card for the throttle. */
+/** Record a DELIVERED card for the throttle (a failed send keeps the slot). */
 export function noteUnarmedCard(home: string, now = Date.now()): void {
   lastCardAt.set(home, now);
 }
@@ -129,4 +166,28 @@ export function formatUnarmedCard(v: UnarmedVerdict): string {
     "wake, no native callback — the follow-up has nothing to fire it. " +
     "Arm a task/sleep before ending the turn."
   );
+}
+
+/**
+ * The agent_end entry point: evaluate the collected commands, post the card
+ * through the channel when the verdict hits (throttled per home, best effort
+ * - a card failure is logged and never breaks run end), then reset the run
+ * state. A delivered card is the only thing that burns the throttle slot.
+ */
+export async function unarmedTurnEnd(
+  ch: ChannelConfig,
+  home: string,
+  runStartMs: number,
+): Promise<void> {
+  const cmds = cmdsThisRun;
+  cmdsThisRun = [];
+  if (cmds.length === 0) return;
+  try {
+    const v = checkUnarmedTurn({ cmds, home, runStartMs });
+    if (!v.hit || !unarmedCardAllowed(home)) return;
+    const r = await sendDiscordMessage(ch, formatUnarmedCard(v));
+    if (r.success) noteUnarmedCard(home);
+  } catch (e) {
+    console.error("[unarmed] card failed:", e instanceof Error ? e.message : e);
+  }
 }
