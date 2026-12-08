@@ -14,7 +14,11 @@ import type {
   ExtensionAPI,
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
-
+import {
+  awaitCompactComplete,
+  isCompactInFlight,
+  sessionFileHasCompactionEntry,
+} from "./compact-restart-gate";
 import {
   editDiscordMessage,
   getChannelCursor,
@@ -44,6 +48,7 @@ import {
 } from "./index";
 import { armOpTick, machine, opTickLine, settleCompactTick } from "./live";
 import { clearQueuedInbound, midTurnQueues } from "./queue";
+import { ROTATION_STALE_SIZE_BYTES } from "./rotation-stale";
 import { sanitizeUnknownValue } from "./sanitize";
 import { defaultHome } from "./todos";
 import {
@@ -173,6 +178,22 @@ export function consumeOpMarker(pi: ExtensionAPI, ctx: ExtensionContext): void {
     typeof m?.channelId === "string" &&
     typeof m?.finalText === "string" &&
     m.finalText.length > 0;
+  // #391 respawn guard (requirement 2): the auto-compact restart must
+  // never leave the respawn resuming the UN-COMPACTED live session. A
+  // handoff marker + a live session file above the 1.5 MB soft cap with
+  // NO compaction entry = the restart raced the summarization. Move the
+  // file aside, KEEP the marker (the next boot seeds from the handover
+  // and settles the placeholder), and exit for the respawn - 'pi -c'
+  // then finds no oversized file and starts fresh. Unit-managed only
+  // (jarate#337 pattern): otherwise the boot stands.
+  if (
+    valid &&
+    m.op === "handoff" &&
+    m.seeded !== true &&
+    guardUncompactedResume(ctx)
+  ) {
+    return;
+  }
   if (valid && m.op === "handoff" && m.seeded !== true) {
     try {
       seedFromHandoffDoc(pi, ctx);
@@ -199,6 +220,41 @@ export function consumeOpMarker(pi: ExtensionAPI, ctx: ExtensionContext): void {
       sendDiscordMessage(ch, machine(m.finalText)).catch(() => {}),
     );
   else sendDiscordMessage(ch, machine(m.finalText)).catch(() => {});
+}
+
+/** The #391 respawn guard (see consumeOpMarker). Deterministic inputs
+ *  only: the marker op, the live file size vs the 1.5 MB soft cap, and
+ *  the structural compaction-entry check. Returns true when the guard
+ *  TRIPPED: the oversized pre-compact file is moved aside (stale
+ *  siblings archived) and the process exits for the respawn; the marker
+ *  is KEPT - the next boot seeds from the handover. A failed move does
+ *  NOT exit (exit loop); the boot stands, the watch flags it. */
+function guardUncompactedResume(ctx: ExtensionContext): boolean {
+  if (!process.env.XDG_RUNTIME_DIR) return false;
+  const live = safeSessionFile(ctx);
+  if (!live) return false;
+  let size = 0;
+  try {
+    size = fs.statSync(live).size;
+  } catch {
+    return false;
+  }
+  if (size <= ROTATION_STALE_SIZE_BYTES) return false;
+  if (sessionFileHasCompactionEntry(live)) return false; // summary landed
+  const mb = (size / (1024 * 1024)).toFixed(1);
+  console.log(
+    `[handoff] #391: respawn guard - live session file ${mb} MB (above the 1.5 MB soft cap, no compaction entry): the auto-compact restart raced the summarization; moving the file aside and re-arming a fresh seeded boot`,
+  );
+  moveSessionFileAside(ctx, live);
+  archiveStaleSessions(live);
+  if (fs.existsSync(live)) {
+    console.error(
+      "[handoff] #391: respawn guard - the session file move failed; standing up on the oversized session (the rotation-stale watch flags it)",
+    );
+    return false;
+  }
+  (processExitHook ?? process.exit.bind(process))(1);
+  return true;
 }
 
 /** Flip seeded=true on the handoff op marker (F4 crash-safety flip). */
@@ -395,12 +451,51 @@ function armRestartWatchdog(
   t.unref?.();
 }
 
+/** #391: the deterministic auto-compact restart gate (the move-aside
+ *  shape - no wait is added to the common fast-summary case). A restart
+ *  issued while a compaction is in flight gets the live session file
+ *  moved aside FIRST (the respawn's 'pi -c' can then never resume the
+ *  pre-compact file) and then waits for the compact-complete signal,
+ *  bounded by `boundMs` (the caller passes COMPACT_FALLBACK_MS). At the
+ *  bound the restart proceeds anyway: the move-aside already made the
+ *  resume deterministic. No compaction in flight: no-op, no wait.
+ *  Exported for direct tests (injectable bound). */
+export async function gateAutoCompactRestart(
+  ctx: ExtensionContext,
+  boundMs: number = COMPACT_FALLBACK_MS,
+): Promise<void> {
+  if (!isCompactInFlight()) return;
+  const live = safeSessionFile(ctx);
+  let moved = false;
+  if (live && fs.existsSync(live)) {
+    console.log(
+      "[handoff] #391: restart requested while a compaction is in flight - moving the live session file aside so the resume cannot load the pre-compact session",
+    );
+    moveSessionFileAside(ctx, live);
+    archiveStaleSessions(live);
+    moved = !fs.existsSync(live);
+  }
+  const outcome = await awaitCompactComplete(boundMs);
+  if (outcome === "completed") {
+    console.log(
+      "[handoff] #391: compaction completed before the restart bound - restart proceeding",
+    );
+  } else {
+    console.log(
+      `[handoff] #391: compaction still in flight at the ${Math.round(boundMs / 1000)}s restart bound - proceeding; the resume is deterministic (${moved ? "the live session file was moved aside" : "the live session file is not on disk"})`,
+    );
+  }
+}
+
 export function scheduleOpShutdown(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
   ch: ChannelConfig,
   placeholderP: Promise<string | null>,
   preShutdown?: () => void,
+  /** #391: the compact-complete wait bound (default COMPACT_FALLBACK_MS;
+   *  injectable for the hermetic bound test). */
+  compactBoundMs: number = COMPACT_FALLBACK_MS,
 ): void {
   const entry = compactingChannels.get(ch.id);
   const timer = setTimeout(() => {
@@ -432,6 +527,24 @@ export function scheduleOpShutdown(
       } catch (e) {
         console.error(`[op] ${ch.id} pre-shutdown failed, forcing respawn:`, e);
         process.exit(1); // F3 parity: never leave a zombie half-state
+      }
+      // #391: the deterministic auto-compact restart gate - only the
+      // handoff (auto-compact) restart chain is gated. A restart issued
+      // while a compaction is in flight moves the live session file
+      // aside FIRST and then waits for the compact-complete signal,
+      // bounded. No compaction in flight (the common fast-summary case):
+      // the gate is a no-op - no wait is added. A gate failure never
+      // blocks the restart (the consumeOpMarker respawn guard is the
+      // belt).
+      if (entry.label === "handing-off") {
+        try {
+          await gateAutoCompactRestart(ctx, compactBoundMs);
+        } catch (e) {
+          console.error(
+            `[op] ${ch.id} #391 gate failed, forcing respawn:`,
+            sanitizeUnknownValue(e),
+          );
+        }
       }
       const unit = resolveSystemdUnit(ctx.cwd);
       requestSystemdRestart(unit);

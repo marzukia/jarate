@@ -6,6 +6,11 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
+  noteCompactStarted,
+  resetCompactRestartGateForTest,
+  signalCompactComplete,
+} from "./compact-restart-gate";
+import {
   clearDiscordStatesForTest,
   getChannelCursor,
   loadPersistedCursors,
@@ -39,9 +44,12 @@ import {
   queueMidTurnInbound,
 } from "./queue";
 import {
+  beginRestartOp,
   buildRestartCommand,
+  consumeOpMarker,
   moveSessionFileAside,
   parseUndoCount,
+  scheduleOpShutdown,
   setLiveKickoffStateHookForTest,
   setProcessExitHookForTest,
   setSystemdRestartHookForTest,
@@ -56,6 +64,7 @@ import {
 } from "./rotation-stale";
 import {
   type ChannelMessage,
+  getDefaultChannel,
   loadChannelConfig,
   resolveSystemdUnit,
 } from "./types";
@@ -235,6 +244,7 @@ describe("handoff mechanism B (size-gated restart)", () => {
   afterEach(() => {
     setSystemdRestartHookForTest(null);
     setProcessExitHookForTest(null);
+    resetCompactRestartGateForTest();
     (globalThis as any).fetch = realFetch;
     (handlers as any) = {};
     clearAllCompacting();
@@ -651,6 +661,7 @@ describe("restart-class ops (/reset /restart): block + tick + cursor replay", ()
   afterEach(async () => {
     clearDiscordStatesForTest(); // no auto-react suppression leaks across tests
     jest.useRealTimers();
+    resetCompactRestartGateForTest();
     stopAllOpTicks();
     clearAllCompacting();
     settlePiCompact();
@@ -1991,5 +2002,294 @@ describe("#315 P0: rotation-stale watch (arm / tick / clear)", () => {
       if (oldXdg !== undefined) process.env.XDG_RUNTIME_DIR = oldXdg;
     }
     expect(posted.length).toBe(0);
+  });
+});
+
+// ─── Auto-compact restart determinism (issue #391) ────────────────────────
+// The incident: the auto-compact restart was issued while the compaction
+// summarization was still in flight (a fixed 'sleep 3' cannot gate a
+// 744-message summary); the restart killed the summary and the respawn
+// resumed the UN-COMPACTED live session file -> the compact/restart chain
+// repeated. The enforcement (all deterministic, inference-free):
+// - the restart gate (scheduleOpShutdown, handing-off ops only): a
+//   compaction in flight moves the live session file aside BEFORE the
+//   restart request and then waits for the compact-complete signal,
+//   bounded by COMPACT_FALLBACK_MS (injectable here);
+// - the respawn guard (consumeOpMarker): a handoff marker + an oversized
+//   live file with no compaction entry moves the file aside, keeps the
+//   marker and exits for a fresh seeded boot.
+
+describe("auto-compact restart determinism (#391)", () => {
+  let tmp = "";
+  let oldHome = "";
+  let storeDir = "";
+  let sessDir = "";
+  let liveFile = "";
+  let pi: any;
+  let ctx: any;
+  let shutdowns = 0;
+  let seedMsgs: string[] = [];
+  let restarter: string[] = [];
+  let exitCodes: number[] = [];
+  let liveFileAtRestart: boolean | null = null;
+  let fetchCalls: { url: string; method: string; body?: any }[] = [];
+  const realFetch = globalThis.fetch;
+
+  const CHANNELS = [
+    {
+      id: "ch1",
+      name: "Test",
+      type: "discord",
+      botToken: "tok1",
+      ownerUserId: "uid",
+      default: true,
+    },
+  ];
+
+  // wait out a pending op shutdown (300ms arm + immediate isIdle)
+  const waitOpShutdown = () => new Promise((r) => setTimeout(r, 1100));
+
+  const markerPath = () => path.join(tmp, ".tmp", "op-marker.json");
+
+  const writeMarker = (m: Record<string, unknown>) => {
+    fs.mkdirSync(path.dirname(markerPath()), { recursive: true });
+    fs.writeFileSync(markerPath(), JSON.stringify(m));
+  };
+
+  const writeSettings = () => {
+    fs.mkdirSync(path.join(tmp, ".pi"), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmp, ".pi", "settings.json"),
+      JSON.stringify({
+        channels: CHANNELS,
+        handoff: { enabled: true, storeDir },
+      }),
+    );
+  };
+
+  const channelOf = () => getDefaultChannel(loadChannelConfig(tmp))!;
+
+  const handoffOp = (boundMs?: number) => {
+    const ch = channelOf();
+    const placeholderP = beginRestartOp(
+      pi,
+      ctx,
+      ch,
+      "handoff",
+      "handing-off",
+      "context handoff -> new session",
+    );
+    scheduleOpShutdown(pi, ctx, ch, placeholderP, undefined, boundMs);
+  };
+
+  beforeEach(() => {
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gate-391-"));
+    oldHome = process.env.HOME || "";
+    process.env.HOME = path.join(tmp, "home");
+    fs.mkdirSync(path.join(tmp, "home"), { recursive: true });
+    storeDir = path.join(tmp, "home", "handovers");
+    sessDir = path.join(tmp, "sessions");
+    fs.mkdirSync(sessDir, { recursive: true });
+    liveFile = path.join(sessDir, "live.jsonl");
+    fs.writeFileSync(liveFile, "x".repeat(1024));
+    writeSettings();
+    shutdowns = 0;
+    seedMsgs = [];
+    restarter = [];
+    exitCodes = [];
+    liveFileAtRestart = null;
+    fetchCalls = [];
+    pi = {
+      on: () => {},
+      sendMessage: () => {},
+      sendUserMessage: (c: string) => {
+        seedMsgs.push(c);
+      },
+      registerMessageRenderer: () => {},
+      registerTool: () => {},
+    };
+    ctx = {
+      cwd: tmp,
+      ui: { setStatus: () => {} },
+      isIdle: () => true,
+      hasPendingMessages: () => false,
+      abort: () => {},
+      model: { id: "m", name: "M", provider: "p" },
+      modelRegistry: { getAvailable: () => [] },
+      sessionManager: {
+        getSessionFile: () => liveFile,
+        getSessionId: () => "sess-391",
+      },
+      getContextUsage: () => ({
+        tokens: 1000,
+        contextWindow: 262144,
+        percent: 1,
+      }),
+      compact: () => {},
+      shutdown: () => {
+        shutdowns++;
+      },
+      on: () => {},
+    };
+    seedChannelStateForTest("ch1", "ch1", path.join(tmp, ".tmp"));
+    setChannelCursor("ch1", "1000");
+    (globalThis as any).fetch = jest.fn(async (url: any, init?: any) => {
+      fetchCalls.push({
+        method: init?.method ?? "GET",
+        url: String(url),
+        body: init?.body,
+      });
+      return { ok: true, status: 200, json: async () => ({ id: "out1" }) };
+    });
+    // the restart hook records whether the live file is still on disk AT
+    // the restart request: the #391 gate must have moved it aside first
+    setSystemdRestartHookForTest((u) => {
+      liveFileAtRestart = fs.existsSync(liveFile);
+      restarter.push(u);
+    });
+    setProcessExitHookForTest((c) => {
+      exitCodes.push(c);
+    });
+  });
+  afterEach(() => {
+    setSystemdRestartHookForTest(null);
+    setProcessExitHookForTest(null);
+    resetCompactRestartGateForTest();
+    (globalThis as any).fetch = realFetch;
+    clearAllCompacting();
+    settlePiCompact();
+    stopAllOpTicks();
+    setHandoffRestartArmed(false);
+    setLiveKickoffStateHookForTest(null);
+    process.env.HOME = oldHome;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  test("(a) summary completes before the restart: the gate is a no-op - normal resume", async () => {
+    // the compact-complete signal landed before the restart op ran: no
+    // compaction in flight -> the gate adds no wait and moves nothing.
+    noteCompactStarted();
+    signalCompactComplete();
+    handoffOp();
+    await waitOpShutdown();
+    expect(restarter).toEqual(["pi.service"]);
+    expect(shutdowns).toBe(1);
+    expect(liveFileAtRestart).toBe(true); // untouched at the restart
+    expect(fs.existsSync(liveFile)).toBe(true); // the gate moved nothing
+  });
+
+  test("(b) restart issued while a summary is in flight: the live file is moved aside BEFORE the restart request", async () => {
+    noteCompactStarted(); // the summarization is in flight
+    handoffOp();
+    // the summary lands while the gate waits (stubbed compact-complete)
+    setTimeout(() => signalCompactComplete(), 400);
+    await waitOpShutdown();
+    expect(liveFileAtRestart).toBe(false); // moved aside before the request
+    expect(restarter).toEqual(["pi.service"]);
+    expect(shutdowns).toBe(1);
+    expect(fs.existsSync(liveFile)).toBe(false);
+    expect(
+      fs.readdirSync(sessDir).some((f) => f.startsWith("live.jsonl.reset-")),
+    ).toBe(true);
+  });
+
+  test("(c) fallback bound: the summary exceeds the bound - the restart proceeds, the resume is deterministic", async () => {
+    noteCompactStarted(); // the summary NEVER lands
+    handoffOp(50); // injected bound (production: COMPACT_FALLBACK_MS)
+    await waitOpShutdown();
+    expect(fs.existsSync(liveFile)).toBe(false); // moved aside at the gate
+    expect(liveFileAtRestart).toBe(false);
+    expect(restarter).toEqual(["pi.service"]); // the restart proceeded
+    expect(shutdowns).toBe(1);
+  });
+
+  const handoffMarker = () =>
+    writeMarker({
+      op: "handoff",
+      channelId: "ch1",
+      at: Date.now(),
+      msgId: null,
+      finalText: "context handoff -> new session (file was 1.5 MB)",
+      seeded: false,
+    });
+
+  test("respawn guard: oversized live file + no compaction entry -> move aside + exit, marker KEPT", () => {
+    fs.writeFileSync(liveFile, "x".repeat(1_600_000)); // > 1.5 MB soft cap
+    handoffMarker();
+    consumeOpMarker(pi, ctx);
+    expect(exitCodes).toEqual([1]); // F7-pattern respawn
+    expect(fs.existsSync(liveFile)).toBe(false); // the pre-compact file is gone
+    expect(
+      fs.readdirSync(sessDir).some((f) => f.startsWith("live.jsonl.reset-")),
+    ).toBe(true);
+    expect(fs.existsSync(markerPath())).toBe(true); // kept: the next boot seeds
+    expect(seedMsgs).toHaveLength(0); // no seed this boot - the respawn owns it
+  });
+
+  test("respawn guard negative: oversized file WITH a compaction entry -> normal settle", () => {
+    fs.writeFileSync(
+      liveFile,
+      `{"type":"compaction","summary":"s"}\n${"x".repeat(1_600_000)}`,
+    );
+    handoffMarker();
+    consumeOpMarker(pi, ctx);
+    expect(exitCodes).toEqual([]); // the summary landed: no trip
+    expect(fs.existsSync(liveFile)).toBe(true);
+    expect(fs.existsSync(markerPath())).toBe(false); // consumed
+  });
+
+  test("respawn guard negative: small live file -> normal settle (no trip)", () => {
+    handoffMarker();
+    consumeOpMarker(pi, ctx);
+    expect(exitCodes).toEqual([]);
+    expect(fs.existsSync(liveFile)).toBe(true);
+    expect(fs.existsSync(markerPath())).toBe(false);
+  });
+
+  test("respawn guard negative: no XDG_RUNTIME_DIR -> normal settle (no exit without a respawn)", () => {
+    const oldXdg = process.env.XDG_RUNTIME_DIR;
+    delete process.env.XDG_RUNTIME_DIR;
+    try {
+      fs.writeFileSync(liveFile, "x".repeat(1_600_000));
+      handoffMarker();
+      consumeOpMarker(pi, ctx);
+      expect(exitCodes).toEqual([]);
+      expect(fs.existsSync(liveFile)).toBe(true);
+      expect(fs.existsSync(markerPath())).toBe(false);
+    } finally {
+      if (oldXdg !== undefined) process.env.XDG_RUNTIME_DIR = oldXdg;
+    }
+  });
+
+  test("convergence: after the guard trips, the next boot seeds fresh from the handover", () => {
+    writeHandover(
+      [
+        "# Handover - 2026-12-08 · session s · 200k tokens → handoff",
+        "",
+        "## 1 · Mission",
+        "Ship the bridge with tests.",
+        "",
+        "## 2 · In-flight (NOW)",
+        "Wiring the compact handler.",
+        "",
+        "## 10 · Last 3 user asks",
+        "1. do the thing",
+      ].join("\n"),
+      { storeDir, now: new Date() },
+    );
+    fs.writeFileSync(liveFile, "x".repeat(1_600_000));
+    handoffMarker();
+    consumeOpMarker(pi, ctx); // boot 1: the guard trips
+    expect(exitCodes).toEqual([1]);
+    expect(fs.existsSync(markerPath())).toBe(true);
+    // boot 2: 'pi -c' found no oversized file -> a fresh small session
+    fs.writeFileSync(liveFile, "{}\n");
+    setLiveKickoffStateHookForTest(() => ({
+      dispatchText: "**jobs · none**",
+      todoBoard: "**todos · none**",
+    }));
+    consumeOpMarker(pi, ctx); // seeds from the doc, settles, unlinks
+    expect(seedMsgs).toHaveLength(1);
+    expect(fs.existsSync(markerPath())).toBe(false);
   });
 });
