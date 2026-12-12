@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-
+import { __resetChsendDedupForTest, chsendDedupTurnEnd } from "./chsend-dedup";
 import { clearDiscordStatesForTest } from "./discord";
 import extension, {
   deliverDueTasks,
@@ -1698,6 +1698,7 @@ describe("channel-send (integration)", () => {
     tools = {};
     fetchCalls = [];
     fetchImpl = null;
+    __resetChsendDedupForTest();
     pi = {
       registerMessageRenderer: () => {},
       registerTool: (t: any) => {
@@ -1738,6 +1739,7 @@ describe("channel-send (integration)", () => {
 
   afterEach(() => {
     clearDiscordStatesForTest();
+    __resetChsendDedupForTest();
     globalThis.fetch = realFetch;
     process.env.HOME = realHome;
     delete process.env.CHANNEL_SEND_TIMEOUT_MS;
@@ -1791,6 +1793,83 @@ describe("channel-send (integration)", () => {
     );
     const post = fetchCalls.find((c) => c.method === "POST");
     expect(JSON.parse(post!.body).content).toBe(md);
+  });
+
+  test("#393 dedup: a byte-identical repeat in the same turn is suppressed (not posted) and counted", async () => {
+    const r1 = await tools["channel-send"].execute(
+      "1",
+      { content: "status: checking the job" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    expect(r1.details.ok).toBe(true);
+    expect(r1.details.suppressed).toBeUndefined();
+    const r2 = await tools["channel-send"].execute(
+      "2",
+      { content: "status: checking the job" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    // suppressed: no second POST for the same content, counted
+    expect(r2.details.suppressed).toBe(true);
+    expect(r2.details.dedupCount).toBe(1);
+    expect(r2.content[0].text).toContain("suppressed");
+    const posts = fetchCalls.filter(
+      (c) =>
+        c.method === "POST" &&
+        String(c.body).includes("status: checking the job"),
+    );
+    expect(posts).toHaveLength(1);
+    // the count rides in the turn summary line (the turn-end read)
+    expect(chsendDedupTurnEnd()).toBe(1);
+    // a fresh turn: the identical content posts again
+    const r3 = await tools["channel-send"].execute(
+      "3",
+      { content: "status: checking the job" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    expect(r3.details.suppressed).toBeUndefined();
+  });
+
+  test("#393 dedup: a failed send holds no slot (an identical retry posts)", async () => {
+    fetchImpl = (_url: any, init?: any) => {
+      if (init?.method === "POST")
+        return Promise.resolve({
+          ok: false,
+          status: 403,
+          json: async () => ({}),
+          text: async () => "Missing Access",
+        });
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: async () => ({ id: "out1" }),
+        text: async () => "",
+      });
+    };
+    const r1 = await tools["channel-send"].execute(
+      "1",
+      { content: "x" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    expect(r1.details.ok).toBe(false);
+    const r2 = await tools["channel-send"].execute(
+      "2",
+      { content: "x" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    // the first send never landed: the retry is not a dup
+    expect(r2.details.suppressed).toBeUndefined();
+    expect(r2.details.ok).toBe(false);
+    expect(chsendDedupTurnEnd()).toBe(0);
   });
 
   test("after an inbound, posts to THAT channel under THAT token (own identity, no fanout)", async () => {

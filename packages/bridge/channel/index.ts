@@ -31,6 +31,7 @@ import { Box, Markdown, Spacer, Text } from "@earendil-works/pi-tui";
 import { logTimerGateFailure, staleSkipPrefix } from "./auto-compact";
 import { BTW_HINT, extractBtwSuffix } from "./btw";
 import { censor } from "./censor";
+import { chsendDedupResetRun } from "./chsend-dedup";
 import { applyCitationLint } from "./citation-lint";
 import {
   buildInteractionHandler,
@@ -137,6 +138,7 @@ import {
   unansweredRequeue,
   updateQueuedInbound,
 } from "./queue";
+import { reploopNote, reploopResetRun, reploopTurnEnd } from "./reploop";
 import { buildRepliedMessageBlock } from "./reply-context";
 import {
   COMPACT_FALLBACK_MS,
@@ -2478,6 +2480,7 @@ export default function (pi: ExtensionAPI) {
       essential,
     });
     unarmedNote(event.toolName, event.input);
+    reploopNote(event.toolName, event.input);
     // Display gate (#38/#10): level 0 renders nothing; level 1 renders
     // essential tools only (reads, read-only bash, ... stay hidden);
     // level 2 renders every call. The edit renders the FULL working frame
@@ -2926,15 +2929,13 @@ export default function (pi: ExtensionAPI) {
       // A flush-started compact above already owns the op window, so the gate yields to it.
       autoCompactByToken(pi, ctx);
 
-      // Capture the run's channel BEFORE the re-wake await: a second channel's inbound can arrive
-      // during that await and overwrite lastActiveChannel (the #84 frame settle resolves its OWN channel).
+      // Capture the run's channel BEFORE the re-wake await: a second inbound during that await would overwrite lastActiveChannel (the #84 frame settle resolves its OWN channel).
       const ch = lastActiveChannel;
 
       // Un-armed promise tripwire (issue #1056): one line when a run backgrounds a job with no armed wake.
       if (ch) await unarmedTurnEnd(ch, defaultHome(), runStartedAt);
 
-      // SPEC B: clear the ephemeral live-text message on run end (before the re-wake, whose turn_start
-      // would orphan it). #84: delete on ITS OWN channel — lastActiveChannel may have moved. Best effort.
+      // SPEC B: clear the ephemeral live-text message on run end (before the re-wake, whose turn_start would orphan it). #84: delete on ITS OWN channel - lastActiveChannel may have moved. Best effort.
       {
         const ltId = liveTextMsgId;
         const ltChId = liveTextChannelId;
@@ -2953,6 +2954,11 @@ export default function (pi: ExtensionAPI) {
       if (hasUsage(runStats))
         lastRunUsage.value = { stats: runStats, at: new Date() };
 
+      const usage = runUsageLine(runStats);
+      const rep = ch
+        ? await reploopTurnEnd(ch, defaultHome(), runStartedAt, usage)
+        : null;
+
       // Re-wake: inbounds that arrived while this run was in flight were queued
       // (not steered into it) so they cannot be swallowed. Start a fresh run for
       // the oldest queued one now. Awaiting it guarantees the message is handed
@@ -2963,16 +2969,15 @@ export default function (pi: ExtensionAPI) {
       // YIELD TO IN-FLIGHT INTERRUPTS (any channel): an in-flight interrupt's
       // settle loop is waiting on isIdle() so its message can start the next
       // run. A re-wake run started here would hold isIdle() false for the run's
-      // whole duration (minutes), the interrupt would burn its 120 s settle
-      // cap, and its placeholder would linger until a later re-wake finally
-      // delivered it (2026-09-30 incident: re-wake run started 2 s after the
-      // abort and ate the entire settle window). The entries stay queued
-      // (FIFO position and acks intact — nothing popped); the interrupt run's
-      // own agent_end re-wakes them. /stop in the window clears only its OWN
-      // channel's queue (non-held) — cross-channel entries are rescued by the
-      // interrupt cancel branch's re-wake kick (runMidRunInterrupt); held
-      // channels are skipped by popOldestQueuedInbound. Nothing is lost or
-      // double-sent.
+      // whole duration (minutes), the interrupt would burn its 120 s settle cap,
+      // and its placeholder would linger until a later re-wake finally delivered
+      // it (2026-09-30 incident: re-wake run started 2 s after the abort and ate
+      // the entire settle window). The entries stay queued (FIFO position and
+      // acks intact - nothing popped); the interrupt run's own agent_end
+      // re-wakes them. /stop in the window clears only its OWN channel's queue
+      // (non-held) - cross-channel entries are rescued by the interrupt cancel
+      // branch's re-wake kick (runMidRunInterrupt); held channels are skipped
+      // by popOldestQueuedInbound. Nothing is lost or double-sent.
       if (interruptingChannels.size > 0) {
         console.log(
           `[channel] re-wake deferred: interrupt in flight (${[...interruptingChannels].join(", ")})`,
@@ -3006,13 +3011,15 @@ export default function (pi: ExtensionAPI) {
         state: failurePostText(event.messages ?? [], userStoppedRun)
           ? "failed"
           : "done",
-        trailing: runUsageLine(runStats) ?? undefined,
+        trailing: rep?.trailing ?? usage ?? undefined,
         chFallback: ch,
       });
       runOpen = false;
 
       toolCallsThisTurn = [];
       unarmedResetRun();
+      reploopResetRun();
+      chsendDedupResetRun();
 
       const send = (text: string, replyTo?: string) => {
         const files = detectAttachmentFiles(text);
