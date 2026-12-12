@@ -13,7 +13,7 @@ import type {
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-
+import { chsendDedupCheck, chsendDedupNote } from "./chsend-dedup";
 import { channelError } from "./commands";
 import {
   deleteDiscordMessage,
@@ -184,7 +184,7 @@ export function registerChannelSendTool(
           details: { ok: false, error: "no bot token" },
         };
       }
-      // Resolved numeric id, or the configured channel reference — the
+      // Resolved numeric id, or the configured channel reference - the
       // same fallback sendDiscordMessage uses internally.
       const channelId = getDiscordChannelId(ch.id) || ch.channel;
       if (!channelId) {
@@ -195,6 +195,20 @@ export function registerChannelSendTool(
           details: { ok: false, error: "no channel id" },
         };
       }
+      // #393 dedup: a byte-identical repeat of a LANDED send this turn is
+      // suppressed (not posted) and counted; the count rides in the turn
+      // summary line. A failed send holds no slot (a retry may land).
+      const dedup = chsendDedupCheck(params.content);
+      if (dedup.dup)
+        return {
+          content: [
+            {
+              type: "text",
+              text: `[ok] suppressed: identical channel-send already posted this turn (dedup #${dedup.count})`,
+            },
+          ],
+          details: { ok: true, suppressed: true, dedupCount: dedup.count },
+        };
       const timeoutMs = channelSendTimeoutMs();
       let timer: ReturnType<typeof setTimeout> | undefined;
       const timeout = new Promise<never>((_resolve, reject) => {
@@ -224,6 +238,7 @@ export function registerChannelSendTool(
         clearTimeout(timer);
       }
       if (r.success) {
+        chsendDedupNote(params.content);
         return {
           content: [
             {
