@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { isolateHomeForTests } from "../test/home-isolation";
+import { __resetChsendDedupForTest, chsendDedupNote } from "./chsend-dedup";
 import {
   clearDiscordStatesForTest,
   seedChannelStateForTest,
@@ -501,6 +502,7 @@ describe("extension handlers (A1/A2/A4)", () => {
     verboseOverride.clear();
     fetchCalls = [];
     msgN = 0;
+    __resetChsendDedupForTest(); // no final-forward dedup leaks across tests
     pi = {
       registerMessageRenderer: () => {},
       registerTool: () => {},
@@ -550,6 +552,7 @@ describe("extension handlers (A1/A2/A4)", () => {
     pendingAttachments.clear();
     clearAllInterrupts(); // armed interrupt timers + in-flight flags
     setInterruptCtx(null);
+    __resetChsendDedupForTest();
     await handlers.agent_end?.({ messages: [] }, ctx); // clears any typing interval
     globalThis.fetch = realFetch;
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -2894,6 +2897,67 @@ describe("extension handlers (A1/A2/A4)", () => {
     expect(contents.filter((t) => t === machine(REPEAT_WARNING)).length).toBe(
       1,
     );
+  });
+
+  test("#398: a final that reposts a landed channel-send (wording drift) is suppressed at message_end AND agent_end", async () => {
+    await handleInbound(pi, inbound("hello", "m1"), ctx);
+    await handlers.turn_start(null, ctx);
+    const fin = (t: string) => ({
+      role: "assistant",
+      content: [{ type: "text", text: t }],
+    });
+    // A channel-send LANDED this turn (the tool's successful post).
+    const landed =
+      "the 09:00 hourly pulse landed: 12 checks green, 0 failures, queue drained";
+    chsendDedupNote(landed);
+    // The step-final reposts it with wording drift (prefix + case drift).
+    // ONE object: agent_end sees the SAME message object pi handed to
+    // message_end (earlySent tracks by identity), so reuse it below.
+    const drifted = fin(
+      `done: The 09:00 hourly pulse LANDED: 12 checks green, 0 failures, queue drained`,
+    );
+    await handlers.message_end({ message: drifted }, ctx);
+    const posts = fetchCalls
+      .filter(
+        (c) => c.method === "POST" && c.url.endsWith("/channels/ch1/messages"),
+      )
+      .map((c) => JSON.parse(c.body).content);
+    // The final was suppressed: no auto-forward post of the drifted text.
+    expect(posts.some((t) => t.includes("hourly pulse"))).toBe(false);
+    // agent_end must NOT re-post it either (earlySent keeps collectFinals
+    // from re-posting a final that was already handled at message_end).
+    await handlers.agent_end({ messages: [drifted] }, ctx);
+    const after = fetchCalls
+      .filter(
+        (c) => c.method === "POST" && c.url.endsWith("/channels/ch1/messages"),
+      )
+      .map((c) => JSON.parse(c.body).content);
+    expect(after.some((t) => t.includes("hourly pulse"))).toBe(false);
+  });
+
+  test("#398: a final with DIFFERENT content still posts (no over-suppression)", async () => {
+    await handleInbound(pi, inbound("hello", "m1"), ctx);
+    await handlers.turn_start(null, ctx);
+    const fin = (t: string) => ({
+      role: "assistant",
+      content: [{ type: "text", text: t }],
+    });
+    chsendDedupNote(
+      "the 09:00 hourly pulse landed: 12 checks green, 0 failures, queue drained",
+    );
+    // Different content: not a repost -> the auto-forward posts.
+    await handlers.message_end(
+      {
+        message: fin("the 10:00 pulse is still pending: 3 checks in flight"),
+      },
+      ctx,
+    );
+    const posts = fetchCalls
+      .filter(
+        (c) => c.method === "POST" && c.url.endsWith("/channels/ch1/messages"),
+      )
+      .map((c) => JSON.parse(c.body).content);
+    expect(posts.some((t) => t.includes("10:00 pulse"))).toBe(true);
   });
 
   test("F1: /undo re-run — session_start re-sends the parked trigger after the undo-restart", async () => {
