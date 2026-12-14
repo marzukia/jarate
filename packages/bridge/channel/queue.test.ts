@@ -9,7 +9,9 @@ import {
   pollDiscord,
   setChannelCursor,
 } from "./discord";
+import { HANDOFF_FRESH_WINDOW_MS } from "./handover";
 import extension, {
+  beginCompacting,
   CHANNEL_MSG_TYPE,
   clearAllCompacting,
   clearAllInterrupts,
@@ -269,6 +271,7 @@ describe("queue control (harness shared with extension handlers A1/A2/A4)", () =
     // next test's mock pi (shared `sent` binding).
     midTurnQueues.clear();
     pendingAttachments.clear();
+    clearAllCompacting(); // jarate#396: the hold tests share this state
     clearAllInterrupts(); // armed interrupt timers + in-flight flags
     setInterruptCtx(null);
     await handlers.agent_end?.({ messages: [] }, ctx); // clears any typing interval
@@ -593,6 +596,51 @@ describe("queue control (harness shared with extension handlers A1/A2/A4)", () =
           c.method === "DELETE" && c.url.includes("/channels/ch1/messages/"),
       );
       expect(del).toBeDefined();
+    });
+  });
+
+  describe("jarate#396 hard-stop hold (compaction + fresh window)", () => {
+    test("a compacting channel holds inbounds even while pi is idle", async () => {
+      beginCompacting(pi, { id: "ch1" } as any, ctx);
+      const before = sent.length;
+      await handleInbound(pi, inbound("hold me", "h1"), ctx);
+      expect(midTurnQueues.get("ch1")?.length).toBe(1);
+      // no new turn: the message waits the line (the settle drain / the
+      // agent_end re-wake releases it; the interrupt is NOT armed).
+      expect(sent).toHaveLength(before);
+    });
+
+    test("a fresh-window hold is queued and drains at the window expiry", async () => {
+      jest.useFakeTimers();
+      // the 30 s interrupt must not beat the 5-min window in this test
+      process.env.PISCORD_INTERRUPT_STEP_TIMEOUT_MS = String(10 * 60_000);
+      // the hold predicate reads the settings storeDir (the default is
+      // "~/.jarate/handovers", expandHome -> $HOME/.jarate/handovers).
+      const storeDir = path.join(
+        process.env.HOME ?? tmp,
+        ".jarate",
+        "handovers",
+      );
+      fs.mkdirSync(storeDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(storeDir, "latest.md"),
+        `updated: ${new Date().toISOString()}\n`,
+      );
+      const before = sent.length;
+      await handleInbound(pi, inbound("in the window", "h2"), ctx);
+      expect(midTurnQueues.get("ch1")?.length).toBe(1);
+      expect(sent).toHaveLength(before); // held: no new turn
+      // at the window expiry: the one-shot drain releases the line
+      jest.advanceTimersByTime(HANDOFF_FRESH_WINDOW_MS + 1000);
+      // the drain calls handleInbound (async): flush the microtask
+      // chain (fake timers - no real time passes).
+      for (let i = 0; i < 10 && sent.length < before + 1; i++) {
+        jest.advanceTimersByTime(0);
+        await Promise.resolve();
+      }
+      expect(sent).toHaveLength(before + 1);
+      expect(midTurnQueues.get("ch1")?.length ?? 0).toBe(0);
+      delete process.env.PISCORD_INTERRUPT_STEP_TIMEOUT_MS;
     });
   });
 });
