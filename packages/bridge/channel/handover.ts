@@ -30,6 +30,7 @@ import {
 } from "./discord";
 import { fmtTokensLC } from "./format";
 import { applyHandoverCap } from "./handover-cap";
+import { prependTailSection } from "./handover-tail";
 import {
   docGateCheck,
   formatEntryLine,
@@ -1060,6 +1061,9 @@ export async function buildHandover(args: BuildHandoverArgs): Promise<string> {
     .concat(ledgerWindow.filter((e) => e.ackedTs != null))
     .map(formatEntryLine);
   let doc = renderDeterministic(state, transcript, header);
+  // jarate#396: the verbatim transcript tail at the TOP of the doc
+  // (current-state-first); the size guard below may condense it.
+  doc = prependTailSection(doc, transcript, ctx.cwd);
   doc = sizeGuard(doc, settings.sizeGuardTokens);
   // #384 guard C: the write-time cap (K_bytes) + per-section budgets.
   const cap = compactionLoopCapBytes(safeContextUsage(ctx)?.contextWindow);

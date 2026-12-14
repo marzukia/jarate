@@ -15,7 +15,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-
+import { backstopMidRun } from "./compact-backstop";
 import { resolveHandoffSettings } from "./handover";
 import { lastActiveChannel } from "./index";
 import { machine } from "./live";
@@ -94,6 +94,11 @@ let rotationStaleSizeNotified = false;
 function rotationStaleTick(ctx: ExtensionContext): void {
   // jarate#337: non-unit pi (one-shot worker run) - the rotation can never fire here, and the shared store cross-session-false-positives. Skip.
   if (!process.env.XDG_RUNTIME_DIR) return;
+  // jarate#396: the mid-run token backstop rides the SAME 5-min tick -
+  // it queues the deferred /compact when the context is at/over the
+  // threshold and the run has not settled (the 80% gate only fires at
+  // agent_settled; the backstop is the mid-run backstop).
+  backstopMidRun(ctx);
   const settings = resolveHandoffSettings(ctx.cwd);
   let live: string | null = null;
   try {

@@ -40,6 +40,7 @@ import extension, {
   resetRuntimeStateForTest,
   runFrame,
   setInterruptCtx,
+  setPendingCompact,
   setRuntimeStateDir,
   TOOL_LINE_MAX,
   TOOL_TEXT_MAX,
@@ -4282,6 +4283,10 @@ describe("handoff token gate: agent_settled re-check (issue #85)", () => {
     // Re-point lastActiveChannel at THIS describe's ch1 (module state,
     // leaked by earlier describes) and load channels for presence paths.
     await handlers.session_start?.(null, ctx);
+    // jarate#396: session_start's rotation tick runs the backstop once
+    // (percent 85 >= 0.8 queues the deferred /compact); the gate tests
+    // start with a clean pending slot.
+    setPendingCompact(null);
   });
   afterEach(() => {
     setProcessExitHookForTest(null);
@@ -4289,6 +4294,7 @@ describe("handoff token gate: agent_settled re-check (issue #85)", () => {
     (handlers as any) = {};
     clearAllCompacting();
     settlePiCompact();
+    setPendingCompact(null); // jarate#396: no leaked pending slot across tests
     stopAllOpTicks();
     process.env.HOME = oldHome;
     fs.rmSync(tmp, { recursive: true, force: true });

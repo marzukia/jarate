@@ -31,7 +31,8 @@ export type LivenessEvent =
   | "session_start"
   | "back_online"
   | "online"
-  | "rotation_stale";
+  | "rotation_stale"
+  | "ctx_not_settling";
 
 export interface LivenessTarget {
   base: string;

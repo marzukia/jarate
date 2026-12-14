@@ -44,6 +44,7 @@ import {
   startCompact,
 } from "./commands";
 import { autoCompactGateBlocked, noteAutoCompact } from "./compact-breaker";
+import { inboundHold } from "./compact-hold";
 import {
   connectDiscord,
   connectDiscordPresence,
@@ -251,8 +252,6 @@ export function setPendingCompact(
 ): void {
   pendingCompact = v;
 }
-// /verbose per-channel override (until restart). Exported for tests and
-// for #10 (3-level display + persistence builds on this).
 // /verbose per-channel override (#10): 3-level tool-call display,
 // persisted in channel-state.json (survives restarts).
 //   0 = text only (no tool calls)
@@ -2599,7 +2598,6 @@ export default function (pi: ExtensionAPI) {
     refreshActivity(ctx);
   });
 
-  // ─── Live ctx% in bot status ───────────────────────────────────────────
   // ─── Live presence status: ctx% • model • state ────────────────────
   const refreshActivity = (ctx: ExtensionContext) => {
     try {
@@ -3582,20 +3580,21 @@ export async function handleInbound(
   const ctxBlock = [channelCtx, repliedBlock].filter(Boolean).join("\n\n");
   const withCtx = (text: string) => `${ctxBlock}\n\n${text}`;
 
-  // #380 (I1): ledger record BEFORE the queue decision — a message queued during the compaction window is recorded even though it never became a session turn (deduped by messageId; the #306 redelivery face).
-  recordInboundInstruction(
-    ch.id,
-    resolveHandoffSettings(ctx.cwd).storeDir,
-    msg,
-  );
+  // #380 (I1): ledger record BEFORE the queue decision - a message queued during the compaction window is recorded even though it never became a session turn (deduped by messageId; the #306 redelivery face).
+  const storeDir = resolveHandoffSettings(ctx.cwd).storeDir;
+  recordInboundInstruction(ch.id, storeDir, msg);
 
   // A run is in flight (streaming or has pending messages). Mid-turn inbounds
   // are queued for a guaranteed re-wake at agent_end instead of steered into
   // the in-flight run, which pi may swallow if the run ends first. forceDirect
   // (the re-wake path) bypasses the gate so the message is never re-queued.
-  const runActive = forceDirect
-    ? false
-    : !ctx.isIdle() || ctx.hasPendingMessages?.() || isCompacting(ch.id);
+  // jarate#396 (op order 2026-12-14): the hard stop - compact-in-progress
+  // OR the handover fresh window holds the inbound (queued, no new turn).
+  const hold = inboundHold(ch.id, storeDir, () =>
+    drainQueuedAfterCompact(pi, ctx),
+  );
+  const runActive =
+    !forceDirect && (!ctx.isIdle() || ctx.hasPendingMessages?.() || hold);
   // #39: while held, EVERY plain message (attachments included) buffers in
   // the re-wake queue without starting a run — even while idle. The buffer
   // drains on /hold off. Held messages never arm the mid-run interrupt:
