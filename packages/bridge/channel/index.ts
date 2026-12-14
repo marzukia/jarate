@@ -31,7 +31,7 @@ import { Box, Markdown, Spacer, Text } from "@earendil-works/pi-tui";
 import { logTimerGateFailure, staleSkipPrefix } from "./auto-compact";
 import { BTW_HINT, extractBtwSuffix } from "./btw";
 import { censor } from "./censor";
-import { chsendDedupResetRun } from "./chsend-dedup";
+import { chsendDedupFinalCheck, chsendDedupResetRun } from "./chsend-dedup";
 import { applyCitationLint } from "./citation-lint";
 import {
   buildInteractionHandler,
@@ -2638,10 +2638,11 @@ export default function (pi: ExtensionAPI) {
     const raw = early ?? finalText(msg);
     if (!raw) return;
     const text = stripNoReply(raw);
-    if (!text) {
-      // Silence chosen (no content beyond NO_REPLY lines): close the turn
-      // (ack + live text) without posting. earlySent keeps collectFinals
-      // from re-posting it at agent_end.
+    // #398: a step-final that reposts a landed channel-send this turn (wording drift) takes the silence path; the G1 line names it.
+    if (!text || (early === null && chsendDedupFinalCheck(text))) {
+      // Silence chosen (no content beyond NO_REPLY lines) or #398 dedup:
+      // close the turn (ack + live text) without posting. earlySent keeps
+      // collectFinals from re-posting it at agent_end.
       earlySent.add(msg);
       if (isLiveTextChannel(ch)) await deleteLiveText(ch);
       if (ch.type === "discord") {
