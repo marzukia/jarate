@@ -57,6 +57,10 @@ import {
   resetStartupMessageSuppressionForTests,
   suppressStartupMessageForThisStart,
 } from "./startup-suppress";
+import {
+  clearWakeWebhookCacheForTest,
+  setWakeWebhookIdForTest,
+} from "./wake-egress";
 
 // Fleet-run gate (hall-monitor #35 gut): a dispatch agent running this
 // suite inherits PI_SESSION_ID=fleetwork-<ticket> from its run wrapper;
@@ -117,6 +121,7 @@ afterEach(() => {
     "ss2",
   ])
     disconnectDiscord(id);
+  clearWakeWebhookCacheForTest();
 });
 
 // ─── M3: startup message gated on bot identity ─────────────────────────────
@@ -629,8 +634,9 @@ test("a webhook post from the bot's OWN application is a machine wake (not self-
       content: "self voice",
     }),
   ).toBe(false);
-  // The bot's own WEBHOOK post (jarate-wake, wake-egress.ts): the
-  // machine-wake lane - delivered, flagged fromWebhook.
+  // The bot's own WEBHOOK post with the jarate-wake id (wake-egress.ts):
+  // the machine-wake lane - delivered, flagged fromWebhook.
+  setWakeWebhookIdForTest("c1", "wh-self");
   expect(
     deliverInboundMessage(st, {
       id: "811",
@@ -642,6 +648,18 @@ test("a webhook post from the bot's OWN application is a machine wake (not self-
   expect(seen.length).toBe(1);
   expect(seen[0].body).toBe("[unarmed-turn] wake");
   expect(seen[0].fromWebhook).toBe(true);
+  // The /status self-reaction class (2026-12-15): the bot's own
+  // INTERACTION-ACK webhook (a different id) is the agent's voice -
+  // skipped, never delivered.
+  expect(
+    deliverInboundMessage(st, {
+      id: "812",
+      author: { id: "bot-1", bot: true },
+      webhook_id: "wh-ack",
+      content: "[status] ctx 62%",
+    }),
+  ).toBe(false);
+  expect(seen.length).toBe(1);
 });
 
 test("gateway: a webhook post from the bot's own application is delivered (machine-wake lane)", async () => {
@@ -662,6 +680,7 @@ test("gateway: a webhook post from the bot's own application is delivered (machi
   st.ready = true;
   st.botUserId = "bot-g";
   // Own plain post -> skipped. Own webhook post (jarate-wake) -> delivered.
+  setWakeWebhookIdForTest("sgw", "wh-self");
   handleMessageCreate(st, {
     id: "9000000000000000010",
     channel_id: "999",
@@ -684,6 +703,19 @@ test("gateway: a webhook post from the bot's own application is delivered (machi
   });
   expect(seen.length).toBe(1);
   expect(seen[0].fromWebhook).toBe(true);
+  // The /status self-reaction class (2026-12-15): the own
+  // INTERACTION-ACK webhook (a different id) is the agent's voice.
+  handleMessageCreate(st, {
+    id: "9000000000000000012",
+    channel_id: "999",
+    author: { id: "bot-g", username: "bot", bot: true },
+    webhook_id: "wh-ack",
+    content: "[status] ctx 62%",
+    attachments: [],
+    embeds: [],
+    timestamp: new Date().toISOString(),
+  });
+  expect(seen.length).toBe(1);
 });
 
 // ─── T4: cursor persistence ───────────────────────────────────────────────
