@@ -19,10 +19,10 @@
  * direction, documented, pinned by test.
  */
 
-import { sendDiscordMessage } from "./discord";
 import { loadWakes } from "./sleep";
 import { loadTasks } from "./tasks";
 import type { ChannelConfig } from "./types";
+import { sendDiscordWakeMessage } from "./wake-egress";
 
 /** One matched background-job marker. */
 export interface BgMarker {
@@ -169,10 +169,15 @@ export function formatUnarmedCard(v: UnarmedVerdict): string {
 }
 
 /**
- * The agent_end entry point: evaluate the collected commands, post the card
- * through the channel when the verdict hits (throttled per home, best effort
- * - a card failure is logged and never breaks run end), then reset the run
- * state. A delivered card is the only thing that burns the throttle slot.
+ * The agent_end entry point: evaluate the collected commands, deliver the
+ * card through the channel's WEBHOOK lane when the verdict hits (the
+ * machine-wake lane, isBgWebhook - a webhook post starts a new turn; a
+ * plain bot post is the agent's own voice and the inbound path skips it
+ * as self, so the card would be inert), throttled per home, best effort
+ * (a card failure is logged and never breaks run end), then reset the run
+ * state. A delivered card is the only thing that burns the throttle slot;
+ * a failed wake post keeps it (no fallback to the bot post: the op order
+ * - the agent's own post is the thing that does not work).
  */
 export async function unarmedTurnEnd(
   ch: ChannelConfig,
@@ -185,7 +190,7 @@ export async function unarmedTurnEnd(
   try {
     const v = checkUnarmedTurn({ cmds, home, runStartMs });
     if (!v.hit || !unarmedCardAllowed(home)) return;
-    const r = await sendDiscordMessage(ch, formatUnarmedCard(v));
+    const r = await sendDiscordWakeMessage(ch, formatUnarmedCard(v));
     if (r.success) noteUnarmedCard(home);
   } catch (e) {
     console.error("[unarmed] card failed:", e instanceof Error ? e.message : e);
