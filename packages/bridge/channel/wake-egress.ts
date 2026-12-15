@@ -37,9 +37,39 @@ export const WAKE_WEBHOOK_NAME = "jarate-wake";
  *  process lifetime, never on disk). */
 const webhookCache = new Map<string, string>();
 
-/** Test seam: drop the webhook URL cache. */
+/** config.id -> webhook ID (the exact-identity half of the self-skip
+ *  exemption: only the jarate-wake webhook is the machine-wake lane;
+ *  the interaction-ack webhooks of the SAME application are the agent's
+ *  voice - the /status self-reaction class, 2026-12-15). */
+const webhookIdCache = new Map<string, string>();
+
+/** The resolved wake-webhook id for a channel (null when unresolved). */
+export function wakeWebhookId(configId: string): string | null {
+  return webhookIdCache.get(configId) ?? null;
+}
+
+/** Test seam: set/drop the wake-webhook-id cache entry. */
+export function setWakeWebhookIdForTest(
+  configId: string,
+  id: string | null,
+): void {
+  if (id === null) webhookIdCache.delete(configId);
+  else webhookIdCache.set(configId, id);
+}
+
+/** True when the post is the bot's OWN application jarate-wake webhook
+ *  (exact webhook_id match; a channel with no resolved wake webhook
+ *  exempts nothing - the classic self-skip stands). */
+export function isOwnWakeWebhookPost(raw: any, configId: string): boolean {
+  if (raw?.webhook_id == null) return false;
+  const id = wakeWebhookId(configId);
+  return id !== null && String(raw.webhook_id) === id;
+}
+
+/** Test seam: drop the webhook URL + id caches. */
 export function clearWakeWebhookCacheForTest(): void {
   webhookCache.clear();
+  webhookIdCache.clear();
 }
 
 /**
@@ -76,6 +106,7 @@ export async function sendDiscordWakeMessage(
         if (wh?.id && wh?.token) {
           url = `${DISCORD_API}/webhooks/${wh.id}/${wh.token}`;
           webhookCache.set(config.id, url);
+          webhookIdCache.set(config.id, String(wh.id));
         }
       } catch (err) {
         return { success: false, error: (err as Error).message };

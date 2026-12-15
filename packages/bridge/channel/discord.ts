@@ -35,6 +35,7 @@ import type {
   ChannelConfig,
   ChannelMessage,
 } from "./types";
+import { isOwnWakeWebhookPost } from "./wake-egress";
 
 export {
   type ChannelSettingsState,
@@ -596,13 +597,14 @@ export function deliverInboundMessage(state: DiscordState, raw: any): boolean {
   persistChannelCursor(state);
 
   const { config, callbacks } = state;
-  // skip self - a webhook post from the bot's OWN application is the
-  // machine-wake lane (the jarate-wake self-wake, wake-egress.ts), not
-  // the agent's voice: the isBgWebhook exemption applies here too.
+  // skip self - ONLY the bot's own jarate-wake webhook (exact id match,
+  // wake-egress.ts) is the machine-wake lane; the interaction-ack
+  // webhooks of the same application (the /status self-reaction class,
+  // 2026-12-15) are the agent's voice and stay skipped.
   if (
     state.botUserId &&
     raw.author?.id === state.botUserId &&
-    !isBgWebhook(raw)
+    !isOwnWakeWebhookPost(raw, config.id)
   )
     return false;
   // Skip other bots unless exempt: any webhook-posted message (the
@@ -1467,13 +1469,20 @@ export function connectDiscordPresence(
  */
 export function handleMessageCreate(st: PresenceState, d: any): void {
   const authorId = d?.author?.id;
-  // skip self - a webhook post from the bot's own application is the
-  // machine-wake lane (isBgWebhook), not the agent's voice.
-  if (st.botUserId && authorId === st.botUserId && !isBgWebhook(d)) return;
   const chId = d?.channel_id != null ? String(d.channel_id) : null;
   if (!chId) return;
   for (const state of statesForToken(st.token)) {
-    if (state.channelId === chId) deliverInboundMessage(state, d);
+    if (state.channelId !== chId) continue;
+    // skip self - the jarate-wake webhook only (exact id, wake-egress.ts);
+    // the interaction-ack webhooks of the same application are the
+    // agent's voice (the /status self-reaction class, 2026-12-15).
+    if (
+      st.botUserId &&
+      authorId === st.botUserId &&
+      !isOwnWakeWebhookPost(d, state.config.id)
+    )
+      return;
+    deliverInboundMessage(state, d);
   }
 }
 
