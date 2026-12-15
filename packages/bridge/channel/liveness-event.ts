@@ -15,7 +15,8 @@
 //
 // Config: the bridge's existing hall-monitor setting (the inbox leg pattern,
 // channel/inbox.ts + channel/version-drift.ts): JARATE_INBOX_URL = the
-// hall-monitor API base (…/api), JARATE_INBOX_KEY = the per-agent key
+// hall-monitor API base (…/api; a base ending /api/fleet is normalized to
+// /api by hm-base.ts #401), JARATE_INBOX_KEY = the per-agent key
 // (X-Agent-Key, falling back to the agent-key file chain — version-drift's
 // resolution, including the JARATE_INBOX_KEY_FILE test seam), JARATE_INBOX_AGENT
 // = this agent's name (falling back to the key file's hm_agent_ line, then the
@@ -25,6 +26,7 @@
 
 import * as fs from "node:fs";
 import * as os from "node:os";
+import { normalizeHmBase } from "./hm-base";
 import { keyFileCandidates, readKeyFile } from "./version-drift";
 
 export type LivenessEvent =
@@ -111,7 +113,7 @@ export function resolveAgentName(): string {
 // Resolve the event target (base + key + agent); null = the feature is off
 // (URL or key unset: no send, one local log line).
 export function resolveLivenessTarget(): LivenessTarget | null {
-  const base = (process.env.JARATE_INBOX_URL ?? "").trim().replace(/\/+$/, "");
+  const base = normalizeHmBase(process.env.JARATE_INBOX_URL ?? "");
   let key = (process.env.JARATE_INBOX_KEY ?? "").trim();
   if (!key) key = readKeyFile(keyFile());
   if (!base || !key) return null;

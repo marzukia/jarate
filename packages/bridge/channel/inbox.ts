@@ -2,7 +2,7 @@
 //
 // The API leg is injected (setInboxHttp) so unit tests are hermetic: no test touches the live hall-monitor API.
 //
-// Config (all via env; unset URL or key = the whole feature is a silent no-op): JARATE_INBOX_URL = the hall-monitor API base (e.g. http://<host>:8001/api), operator-set in the pi.service env file; JARATE_INBOX_KEY = the per-agent key (X-Agent-Key), falling back to the first non-comment line of ~/.config/hall-monitor/agent-key; JARATE_INBOX_AGENT = this agent's name, used to render say rows as `say <from> -> <to>: <body>` (unset = `say <from>: <body>`).
+// Config (all via env; unset URL or key = the whole feature is a silent no-op): JARATE_INBOX_URL = the hall-monitor API base (e.g. http://<host>:8001/api; a base ending /api/fleet is normalized to /api by hm-base.ts #401), operator-set in the pi.service env file; JARATE_INBOX_KEY = the per-agent key (X-Agent-Key), falling back to the first non-comment line of ~/.config/hall-monitor/agent-key; JARATE_INBOX_AGENT = this agent's name, used to render say rows as `say <from> -> <to>: <body>` (unset = `say <from>: <body>`).
 //
 // Delivery is at-least-once, never at-most-once: a row is consumed only after its delivery to pi succeeded, so a bridge death between delivery and consume re-delivers on the next trigger (a duplicated comm is tolerable; a lost one is the failure class this module exists to close).
 //
@@ -19,6 +19,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { sendDiscordMessage } from "./discord";
+import { normalizeHmBase } from "./hm-base";
 import { sendToPi } from "./index";
 import type { ChannelConfig } from "./types";
 
@@ -100,7 +101,7 @@ export function setInboxConfigTtlForTests(ms: number): void {
 export function resolveInboxConfig(): InboxConfig | null {
   if (configCache && Date.now() - configCache.at < configTtlMs)
     return configCache.cfg;
-  const url = (process.env.JARATE_INBOX_URL ?? "").trim().replace(/\/+$/, "");
+  const url = normalizeHmBase(process.env.JARATE_INBOX_URL ?? "");
   let key = (process.env.JARATE_INBOX_KEY ?? "").trim();
   if (!key) key = readKeyFile(INBOX_KEY_FILE);
   const cfg =
@@ -189,7 +190,7 @@ async function postReceive(
   sourceRef?: string | null,
 ): Promise<InboxRow | null> {
   try {
-    const row = (await rawHttp(cfg, "POST", "/inbox/receive", {
+    const row = (await rawHttp(cfg, "POST", "/fleet/inbox/receive", {
       kind,
       sender,
       body: capBody(body, `from ${sender}`),
@@ -229,7 +230,7 @@ async function getUnread(
   return (await safeHttp(
     cfg,
     "GET",
-    `/inbox?status=unread&limit=${limit}`,
+    `/fleet/inbox?status=unread&limit=${limit}`,
   )) as InboxListResponse | null;
 }
 
@@ -239,7 +240,7 @@ async function consumeRow(
   id: number,
   note: string,
 ): Promise<InboxRow | null> {
-  return (await safeHttp(cfg, "POST", "/inbox/consume", {
+  return (await safeHttp(cfg, "POST", "/fleet/inbox/consume", {
     id,
     note,
   })) as InboxRow | null;

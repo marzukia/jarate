@@ -1,6 +1,6 @@
 // version-drift.ts — fleet-wide version parity, startup drift check (#314, G4 of P1 #322): at pi start, compare the git HEAD of the checkout the bridge loads from against the pinned tag SHA the fleet rollout wrote at /var/tmp/jarate-pinned/<uid>. SHA compare only — no LLM in the enforcement path (the page is a plain fetch).
 //
-// Config (same env pattern as the inbox leg, channel/inbox.ts): JARATE_INBOX_URL = the hall-monitor API base (…/api), operator-set in the pi.service env file; JARATE_INBOX_KEY = the per-agent key (X-Agent-Key), falling back to the agent-key file resolved from the fleet path chain (~/.config/hall-monitor/agent-key -> ~/.config/hall-monitor/key -> ~/hall-monitor.key, first existing; lanes onboarded at different times carry different paths on the same host) and extracted by shape priority (an X_AGENT_KEY= line wins — onboarding files carry BASE_URL= before it — then an hm_agent_ line, else the first non-comment line). Neither set = the drift line is logged locally and the page is skipped. JARATE_PINNED_DIR overrides the pointer dir (tests).
+// Config (same env pattern as the inbox leg, channel/inbox.ts): JARATE_INBOX_URL = the hall-monitor API base (…/api; a base ending /api/fleet is normalized to /api by hm-base.ts #401), operator-set in the pi.service env file; JARATE_INBOX_KEY = the per-agent key (X-Agent-Key), falling back to the agent-key file resolved from the fleet path chain (~/.config/hall-monitor/agent-key -> ~/.config/hall-monitor/key -> ~/hall-monitor.key, first existing; lanes onboarded at different times carry different paths on the same host) and extracted by shape priority (an X_AGENT_KEY= line wins — onboarding files carry BASE_URL= before it — then an hm_agent_ line, else the first non-comment line). Neither set = the drift line is logged locally and the page is skipped. JARATE_PINNED_DIR overrides the pointer dir (tests).
 //
 // States: missing pointer file = feature dormant (silent no-op — the rollout has not pinned this host yet); match = in-parity; mismatch = one page to warden via POST <base>/fleet/say (2xx = delivered; a page failure is logged, never thrown — the check must never break startup).
 //
@@ -10,6 +10,7 @@ import { execSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { normalizeHmBase } from "./hm-base";
 
 // Injectable HTTP leg (unit tests replace fetch with a mock; the API leg is injected so no test touches the live hall-monitor API — same pattern as inbox.ts).
 type DriftHttpFn = (
@@ -78,7 +79,7 @@ export function readKeyFile(file: string): string {
 
 // Resolve the page target (base + key); null = no page leg (local log only).
 export function resolveDriftTarget(): { base: string; key: string } | null {
-  const base = (process.env.JARATE_INBOX_URL ?? "").trim().replace(/\/+$/, "");
+  const base = normalizeHmBase(process.env.JARATE_INBOX_URL ?? "");
   let key = (process.env.JARATE_INBOX_KEY ?? "").trim();
   if (!key) key = readKeyFile(keyFile());
   return base && key ? { base, key } : null;

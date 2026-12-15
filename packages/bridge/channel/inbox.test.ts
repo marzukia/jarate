@@ -64,8 +64,8 @@ function mockFetch(state: MockState) {
       json: async () => obj,
     });
 
-    // POST /api/fleet/inbox/receive — idempotent on (agent, source_ref): a re-post returns the existing row (no field changes, no status reset); a null ref is a one-off (always created).
-    if (method === "POST" && u.pathname === "/api/inbox/receive") {
+    // POST /api/fleet/inbox/receive - idempotent on (agent, source_ref): a re-post returns the existing row (no field changes, no status reset); a null ref is a one-off (always created).
+    if (method === "POST" && u.pathname === "/api/fleet/inbox/receive") {
       if (state.failReceive) return resp({ detail: "boom" }, 500);
       const ref = (body?.source_ref as string | undefined) ?? null;
       const existing = ref
@@ -87,8 +87,8 @@ function mockFetch(state: MockState) {
       return resp(row, 200);
     }
 
-    // GET /api/fleet/inbox?status=unread&limit=N — own rows only, oldest first, limit clamped 1..200, count = the whole status set (not the page).
-    if (method === "GET" && u.pathname === "/api/inbox") {
+    // GET /api/fleet/inbox?status=unread&limit=N - own rows only, oldest first, limit clamped 1..200, count = the whole status set (not the page).
+    if (method === "GET" && u.pathname === "/api/fleet/inbox") {
       if (state.failGet) return resp({ detail: "boom" }, 500);
       const status = u.searchParams.get("status") ?? "unread";
       const limit = Math.max(
@@ -99,8 +99,8 @@ function mockFetch(state: MockState) {
       return resp({ count: set.length, messages: set.slice(0, limit) }, 200);
     }
 
-    // POST /api/fleet/inbox/consume — unread -> consumed (consumed_at = now, the first-read time) or -> actioned direct; a plain re-ack of a consumed or actioned row is a 200 no-op (the state, the first-read time, the note are untouched — byte-for-byte wave-1).
-    if (method === "POST" && u.pathname === "/api/inbox/consume") {
+    // POST /api/fleet/inbox/consume - unread -> consumed (consumed_at = now, the first-read time) or -> actioned direct; a plain re-ack of a consumed or actioned row is a 200 no-op (the state, the first-read time, the note are untouched - byte-for-byte wave-1).
+    if (method === "POST" && u.pathname === "/api/fleet/inbox/consume") {
       if (state.failConsume) return resp({ detail: "boom" }, 500);
       const row = state.rows.find((r) => r.id === body?.id);
       if (!row) return resp({ detail: "not found" }, 404);
@@ -357,10 +357,13 @@ describe("redeliverUnread (post-compaction)", () => {
     const firstRead = state.rows[0].consumed_at;
     const firstNote = state.rows[0].consumed_note;
     // A plain re-ack of the consumed row (a flaky double-ack) is a 200 no-op: state, first-read time, note untouched.
-    const res = await mockFetch(state)("http://mock.test/api/inbox/consume", {
-      method: "POST",
-      body: JSON.stringify({ id: row.id, note: "again" }),
-    });
+    const res = await mockFetch(state)(
+      "http://mock.test/api/fleet/inbox/consume",
+      {
+        method: "POST",
+        body: JSON.stringify({ id: row.id, note: "again" }),
+      },
+    );
     expect(res.status).toBe(200);
     expect(state.rows[0].status).toBe("consumed");
     expect(state.rows[0].consumed_at).toBe(firstRead);
@@ -371,10 +374,13 @@ describe("redeliverUnread (post-compaction)", () => {
 describe("actioned terminal no-op", () => {
   test("a plain re-ack of an actioned row is a 200 no-op (terminal; the first-read time is kept)", async () => {
     const row = seedRow("say", "franky", "ping", "actioned");
-    const res = await mockFetch(state)("http://mock.test/api/inbox/consume", {
-      method: "POST",
-      body: JSON.stringify({ id: row.id }),
-    });
+    const res = await mockFetch(state)(
+      "http://mock.test/api/fleet/inbox/consume",
+      {
+        method: "POST",
+        body: JSON.stringify({ id: row.id }),
+      },
+    );
     expect(res.status).toBe(200);
     expect(state.rows[0].status).toBe("actioned");
     expect(state.rows[0].consumed_at).toBe("first-read-t");
