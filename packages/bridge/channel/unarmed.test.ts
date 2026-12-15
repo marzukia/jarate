@@ -170,9 +170,10 @@ describe("unarmedTurnEnd auto-wake backstop (delivered card schedules a re-check
     expect(w.channelName).toBe("unarmed-ch");
     expect(w.wakeAt).toBeGreaterThanOrEqual(before + AUTO_WAKE_AFTER_MS);
     expect(w.wakeAt).toBeLessThanOrEqual(after + AUTO_WAKE_AFTER_MS);
-    expect(w.note).toBe(autoWakeNote(runStart));
-    expect(w.note.startsWith("unarmed recheck:")).toBe(true);
-    expect(w.note).toContain(new Date(runStart).toISOString());
+    const note = w.note ?? "";
+    expect(note).toBe(autoWakeNote(runStart));
+    expect(note.startsWith("unarmed recheck:")).toBe(true);
+    expect(note).toContain(new Date(runStart).toISOString());
   });
 
   test("hit + FAILED card schedules no wake (slot kept)", async () => {
