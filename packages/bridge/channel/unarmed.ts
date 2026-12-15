@@ -19,7 +19,7 @@
  * direction, documented, pinned by test.
  */
 
-import { loadWakes } from "./sleep";
+import { loadWakes, scheduleWake } from "./sleep";
 import { loadTasks } from "./tasks";
 import type { ChannelConfig } from "./types";
 import { sendDiscordWakeMessage } from "./wake-egress";
@@ -143,6 +143,26 @@ export function unarmedResetRun(): void {
 const CARD_TTL_MS = 24 * 60 * 60 * 1000;
 const lastCardAt = new Map<string, number>();
 
+/**
+ * Auto-wake backstop interval (op 2026-12-15: "Jimmy was stuck waiting
+ * on nothing though is there no way around that"). The card only fires
+ * a turn; the promise is revisited deterministically by a re-check wake
+ * scheduled THIS far out when the card is DELIVERED. Named so it is
+ * tunable. Bounded by the 24h card throttle: one auto-wake per
+ * delivered card, never more.
+ */
+export const AUTO_WAKE_AFTER_MS = 15 * 60 * 1000;
+
+/** The re-check wake note (machine-first, names the origin turn). */
+export function autoWakeNote(runStartMs: number): string {
+  return (
+    "unarmed recheck: the bg job from the " +
+    new Date(runStartMs).toISOString() +
+    " turn has no armed wake - collect it or arm one " +
+    "(the [unarmed-turn] card class)"
+  );
+}
+
 /** True when the agent (home) may receive the card now (24h throttle). */
 export function unarmedCardAllowed(home: string, now = Date.now()): boolean {
   const last = lastCardAt.get(home);
@@ -175,9 +195,13 @@ export function formatUnarmedCard(v: UnarmedVerdict): string {
  * plain bot post is the agent's own voice and the inbound path skips it
  * as self, so the card would be inert), throttled per home, best effort
  * (a card failure is logged and never breaks run end), then reset the run
- * state. A delivered card is the only thing that burns the throttle slot;
- * a failed wake post keeps it (no fallback to the bot post: the op order
- * - the agent's own post is the thing that does not work).
+ * state. A delivered card is the only thing that burns the throttle
+ * slot AND schedules the auto-wake backstop (a deterministic re-check
+ * at now + AUTO_WAKE_AFTER_MS, so the promise is revisited even if the
+ * woken agent does not act on the card); a failed wake post keeps it
+ * and schedules no wake (the failed-send class - nothing was delivered,
+ * so nothing owes a re-check). No fallback to the bot post (the op
+ * order - the agent's own post is the thing that does not work).
  */
 export async function unarmedTurnEnd(
   ch: ChannelConfig,
@@ -191,7 +215,21 @@ export async function unarmedTurnEnd(
     const v = checkUnarmedTurn({ cmds, home, runStartMs });
     if (!v.hit || !unarmedCardAllowed(home)) return;
     const r = await sendDiscordWakeMessage(ch, formatUnarmedCard(v));
-    if (r.success) noteUnarmedCard(home);
+    if (r.success) {
+      noteUnarmedCard(home);
+      // Deterministic backstop (no inference: one scheduleWake call on
+      // the delivered-card seam). The 24h card throttle bounds the wake
+      // rate: one auto-wake per delivered card, never more.
+      const now = Date.now();
+      scheduleWake({
+        channelId: ch.id,
+        channelName: ch.name,
+        wakeAt: now + AUTO_WAKE_AFTER_MS,
+        note: autoWakeNote(runStartMs),
+        home,
+        now,
+      });
+    }
   } catch (e) {
     console.error("[unarmed] card failed:", e instanceof Error ? e.message : e);
   }

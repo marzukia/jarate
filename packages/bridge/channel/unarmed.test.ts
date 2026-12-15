@@ -3,10 +3,12 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { clearDiscordStatesForTest, seedChannelStateForTest } from "./discord";
-import { scheduleWake } from "./sleep";
+import { loadWakes, scheduleWake } from "./sleep";
 import { scheduleTask } from "./tasks";
 import {
   __resetUnarmedThrottleForTest,
+  AUTO_WAKE_AFTER_MS,
+  autoWakeNote,
   bgJobMarkers,
   checkUnarmedTurn,
   formatUnarmedCard,
@@ -128,6 +130,105 @@ describe("unarmedTurnEnd wake lane (the card fires a turn, not a bot post)", () 
     // and no plain bot post happened (the op order: the agent's own post
     // is the thing that does not work)
     expect(posts.some((p) => p.url.includes("/messages"))).toBe(false);
+  });
+});
+
+// ─── auto-wake backstop (the card's deterministic follow-up) ──────────
+
+describe("unarmedTurnEnd auto-wake backstop (delivered card schedules a re-check)", () => {
+  function okFetch() {
+    setFetch(async (u, init) => {
+      if (u.endsWith("/channels/999/webhooks")) {
+        if (init?.method === "PUT")
+          return jsonResp(201, { id: "wh1", token: "t1", name: "jarate-wake" });
+        return jsonResp(200, []);
+      }
+      if (u.endsWith("/webhooks/wh1/t1")) return jsonResp(200, {});
+      return jsonResp(200, {});
+    });
+  }
+
+  test("hit + delivered card schedules exactly one wake at now+AUTO_WAKE_AFTER_MS with the note", async () => {
+    okFetch();
+    seedChannelStateForTest("aw1", "999");
+    const ch: any = {
+      id: "aw1",
+      type: "discord",
+      channel: "999",
+      botToken: "tok-aw1",
+      name: "unarmed-ch",
+    };
+    const runStart = Date.now() - 60_000;
+    unarmedNote("bash", { command: "nohup ./job.sh &" });
+    const before = Date.now();
+    await unarmedTurnEnd(ch, home, runStart);
+    const after = Date.now();
+    const wakes = loadWakes(home).filter((w) => w.channelId === "aw1");
+    expect(wakes.length).toBe(1);
+    const w = wakes[0];
+    expect(w.status).toBe("pending");
+    expect(w.channelName).toBe("unarmed-ch");
+    expect(w.wakeAt).toBeGreaterThanOrEqual(before + AUTO_WAKE_AFTER_MS);
+    expect(w.wakeAt).toBeLessThanOrEqual(after + AUTO_WAKE_AFTER_MS);
+    expect(w.note).toBe(autoWakeNote(runStart));
+    expect(w.note.startsWith("unarmed recheck:")).toBe(true);
+    expect(w.note).toContain(new Date(runStart).toISOString());
+  });
+
+  test("hit + FAILED card schedules no wake (slot kept)", async () => {
+    setFetch(async () => jsonResp(404, {}));
+    seedChannelStateForTest("aw2", "999");
+    const ch: any = {
+      id: "aw2",
+      type: "discord",
+      channel: "999",
+      botToken: "tok-aw2",
+      webhookUrl: "https://discord.com/api/webhooks/8/xyz",
+    };
+    unarmedNote("bash", { command: "nohup ./job.sh &" });
+    await unarmedTurnEnd(ch, home, Date.now() - 60_000);
+    expect(loadWakes(home).filter((w) => w.channelId === "aw2")).toEqual([]);
+    // slot kept: nothing was delivered, so nothing owes a re-check
+    expect(unarmedCardAllowed(home)).toBe(true);
+  });
+
+  test("no hit schedules no wake", async () => {
+    okFetch();
+    seedChannelStateForTest("aw3", "999");
+    const ch: any = {
+      id: "aw3",
+      type: "discord",
+      channel: "999",
+      botToken: "tok-aw3",
+    };
+    unarmedNote("bash", { command: "ls -la" });
+    await unarmedTurnEnd(ch, home, Date.now() - 60_000);
+    expect(loadWakes(home)).toEqual([]);
+  });
+
+  test("the 24h throttle bounds: a second card in the window schedules no second wake", async () => {
+    okFetch();
+    seedChannelStateForTest("aw4", "999");
+    const ch: any = {
+      id: "aw4",
+      type: "discord",
+      channel: "999",
+      botToken: "tok-aw4",
+    };
+    unarmedNote("bash", { command: "nohup ./job.sh &" });
+    await unarmedTurnEnd(ch, home, Date.now() - 60_000);
+    const w1 = loadWakes(home).filter((w) => w.channelId === "aw4");
+    expect(w1.length).toBe(1);
+    // a second backgrounding turn inside the throttle window; runStart is
+    // after the auto-wake row so the second verdict is a TRUE hit (not
+    // suppressed by wakeArmed) - only the throttle stands between it and
+    // the card. One auto-wake per delivered card, never more.
+    unarmedNote("bash", { command: "disown $!" });
+    await unarmedTurnEnd(ch, home, w1[0].createdAt + 6_000);
+    expect(loadWakes(home).filter((w) => w.channelId === "aw4")).toHaveLength(
+      1,
+    );
+    expect(unarmedCardAllowed(home)).toBe(false);
   });
 });
 
