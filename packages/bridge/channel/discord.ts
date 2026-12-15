@@ -520,7 +520,8 @@ export async function pollDiscord(configId: string): Promise<void> {
 
 /**
  * Bot messages posted via webhook are the machine-wake lane
- * (hall-monitor cards, pi-bg dispatch callbacks, restart-wake):
+ * (hall-monitor cards, pi-bg dispatch callbacks, restart-wake, the
+ * jarate-wake self-wake - wake-egress.ts):
  * author.bot is true and webhook_id is set. ANY webhook_id exempts
  * them from the other-bot filter - no keyword/tag filter (Andryo
  * 2026-10-20: react to any webhook, the [bg: prefix was pointless).
@@ -595,7 +596,15 @@ export function deliverInboundMessage(state: DiscordState, raw: any): boolean {
   persistChannelCursor(state);
 
   const { config, callbacks } = state;
-  if (state.botUserId && raw.author?.id === state.botUserId) return false; // skip self
+  // skip self - a webhook post from the bot's OWN application is the
+  // machine-wake lane (the jarate-wake self-wake, wake-egress.ts), not
+  // the agent's voice: the isBgWebhook exemption applies here too.
+  if (
+    state.botUserId &&
+    raw.author?.id === state.botUserId &&
+    !isBgWebhook(raw)
+  )
+    return false;
   // Skip other bots unless exempt: any webhook-posted message (the
   // machine-wake lane — see isBgWebhook).
   if (raw.author?.bot && !isBgWebhook(raw)) return false;
@@ -1458,7 +1467,9 @@ export function connectDiscordPresence(
  */
 export function handleMessageCreate(st: PresenceState, d: any): void {
   const authorId = d?.author?.id;
-  if (st.botUserId && authorId === st.botUserId) return; // skip self
+  // skip self - a webhook post from the bot's own application is the
+  // machine-wake lane (isBgWebhook), not the agent's voice.
+  if (st.botUserId && authorId === st.botUserId && !isBgWebhook(d)) return;
   const chId = d?.channel_id != null ? String(d.channel_id) : null;
   if (!chId) return;
   for (const state of statesForToken(st.token)) {

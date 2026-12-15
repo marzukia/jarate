@@ -102,6 +102,7 @@ afterEach(() => {
     "react",
     "noack",
     "gw",
+    "sgw",
     "burst",
     "r1",
     "o1",
@@ -614,6 +615,75 @@ test("webhook-posted bot messages are delivered (any content); plain bot msg ski
   expect(seen[1].body).toBe("just a webhook note");
   // Cursor advanced past all three.
   expect(getDiscordStates().get("o2")?.lastMessageId).toBe("613");
+});
+
+test("a webhook post from the bot's OWN application is a machine wake (not self-skipped)", () => {
+  const st = seenState("999", null);
+  const seen: any[] = [];
+  st.callbacks.onMessage = (m: any) => seen.push(m);
+  // The bot's own plain post: still skipped (the self-skip class).
+  expect(
+    deliverInboundMessage(st, {
+      id: "810",
+      author: { id: "bot-1", bot: true },
+      content: "self voice",
+    }),
+  ).toBe(false);
+  // The bot's own WEBHOOK post (jarate-wake, wake-egress.ts): the
+  // machine-wake lane - delivered, flagged fromWebhook.
+  expect(
+    deliverInboundMessage(st, {
+      id: "811",
+      author: { id: "bot-1", bot: true },
+      webhook_id: "wh-self",
+      content: "[unarmed-turn] wake",
+    }),
+  ).toBe(true);
+  expect(seen.length).toBe(1);
+  expect(seen[0].body).toBe("[unarmed-turn] wake");
+  expect(seen[0].fromWebhook).toBe(true);
+});
+
+test("gateway: a webhook post from the bot's own application is delivered (machine-wake lane)", async () => {
+  setFetch(async (u) => {
+    if (u.endsWith("/users/@me")) return jsonResp(200, { id: "bot-g" });
+    if (u.includes("/messages?limit=1")) return jsonResp(200, []);
+    if (u.includes("/messages")) return jsonResp(200, []);
+    return jsonResp(200, null);
+  });
+  const seen: any[] = [];
+  const ok = await connectDiscord(cfg("sgw"), {
+    onMessage: (m) => seen.push(m),
+    onError: () => {},
+  });
+  expect(ok).toBe(true);
+  await tick();
+  const st = ensurePresenceState("tok-sgw");
+  st.ready = true;
+  st.botUserId = "bot-g";
+  // Own plain post -> skipped. Own webhook post (jarate-wake) -> delivered.
+  handleMessageCreate(st, {
+    id: "9000000000000000010",
+    channel_id: "999",
+    author: { id: "bot-g", username: "bot", bot: true },
+    content: "self voice",
+    attachments: [],
+    embeds: [],
+    timestamp: new Date().toISOString(),
+  });
+  expect(seen.length).toBe(0);
+  handleMessageCreate(st, {
+    id: "9000000000000000011",
+    channel_id: "999",
+    author: { id: "bot-g", username: "bot", bot: true },
+    webhook_id: "wh-self",
+    content: "[unarmed-turn] wake",
+    attachments: [],
+    embeds: [],
+    timestamp: new Date().toISOString(),
+  });
+  expect(seen.length).toBe(1);
+  expect(seen[0].fromWebhook).toBe(true);
 });
 
 // ─── T4: cursor persistence ───────────────────────────────────────────────

@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { clearDiscordStatesForTest, seedChannelStateForTest } from "./discord";
 import { scheduleWake } from "./sleep";
 import { scheduleTask } from "./tasks";
 import {
@@ -17,6 +18,7 @@ import {
   unarmedTurnEnd,
   wakesDeployedSince,
 } from "./unarmed";
+import { clearWakeWebhookCacheForTest } from "./wake-egress";
 
 let home: string;
 
@@ -24,9 +26,109 @@ beforeEach(() => {
   home = fs.mkdtempSync(path.join(os.tmpdir(), "unarmed-"));
   __resetUnarmedThrottleForTest();
   unarmedResetRun();
+  clearWakeWebhookCacheForTest();
 });
 afterEach(() => {
   fs.rmSync(home, { recursive: true, force: true });
+  clearDiscordStatesForTest();
+});
+
+// ─── wake-lane delivery (op order: the card must come from a webhook) ────
+
+function jsonResp(status: number, data: unknown) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    json: async () => data,
+    text: async () => (data ? JSON.stringify(data) : ""),
+  };
+}
+
+function setFetch(handler: (url: string, init?: any) => Promise<any>) {
+  globalThis.fetch = (async (input: any, init?: any) =>
+    handler(String(input), init)) as any;
+}
+
+describe("unarmedTurnEnd wake lane (the card fires a turn, not a bot post)", () => {
+  test("a hit posts the card through the webhook lane and burns the slot", async () => {
+    const posts: { url: string; body: any }[] = [];
+    setFetch(async (u, init) => {
+      posts.push({ url: u, body: init?.body });
+      if (u.endsWith("/channels/999/webhooks")) {
+        if (init?.method === "PUT")
+          return jsonResp(201, { id: "wh1", token: "t1", name: "jarate-wake" });
+        return jsonResp(200, []);
+      }
+      if (u.endsWith("/webhooks/wh1/t1")) return jsonResp(200, {});
+      return jsonResp(200, {});
+    });
+    seedChannelStateForTest("uw1", "999");
+    const ch: any = {
+      id: "uw1",
+      type: "discord",
+      channel: "999",
+      botToken: "tok-uw1",
+    };
+    unarmedNote("bash", { command: "nohup ./job.sh &" });
+    await unarmedTurnEnd(ch, home, Date.now() - 60_000);
+    // the card went out a webhook (the machine-wake lane), never the
+    // bot-token REST (the self-skip class).
+    expect(posts[posts.length - 1].url).toContain("/webhooks/");
+    expect(posts.some((p) => p.url.includes("/messages"))).toBe(false);
+    expect(JSON.parse(posts[posts.length - 1].body).content).toBe(
+      formatUnarmedCard({
+        hit: true,
+        markers: ["nohup", "bg-&"],
+        nativelyArmed: false,
+        wakeArmed: false,
+      }),
+    );
+    // a delivered card burns the throttle slot
+    expect(unarmedCardAllowed(home)).toBe(false);
+  });
+
+  test("an operator-set config.webhookUrl is used as-is", async () => {
+    const posts: string[] = [];
+    setFetch(async (u) => {
+      posts.push(u);
+      return jsonResp(200, {});
+    });
+    seedChannelStateForTest("uw2", "999");
+    const ch: any = {
+      id: "uw2",
+      type: "discord",
+      channel: "999",
+      botToken: "tok-uw2",
+      webhookUrl: "https://discord.com/api/webhooks/7/xyz",
+    };
+    unarmedNote("bash", { command: "nohup ./job.sh &" });
+    await unarmedTurnEnd(ch, home, Date.now() - 60_000);
+    expect(posts).toEqual(["https://discord.com/api/webhooks/7/xyz"]);
+  });
+
+  test("a failed wake post keeps the slot and does NOT fall back to the bot post", async () => {
+    const posts: { url: string }[] = [];
+    setFetch(async (u) => {
+      posts.push({ url: u });
+      // the webhook lane is dead (rotated + re-resolve still 404)
+      return jsonResp(404, {});
+    });
+    seedChannelStateForTest("uw3", "999");
+    const ch: any = {
+      id: "uw3",
+      type: "discord",
+      channel: "999",
+      botToken: "tok-uw3",
+      webhookUrl: "https://discord.com/api/webhooks/8/xyz",
+    };
+    unarmedNote("bash", { command: "nohup ./job.sh &" });
+    await unarmedTurnEnd(ch, home, Date.now() - 60_000);
+    // slot kept (a card that cannot wake is not delivered)
+    expect(unarmedCardAllowed(home)).toBe(true);
+    // and no plain bot post happened (the op order: the agent's own post
+    // is the thing that does not work)
+    expect(posts.some((p) => p.url.includes("/messages"))).toBe(false);
+  });
 });
 
 describe("bgJobMarkers", () => {
