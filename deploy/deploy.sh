@@ -171,17 +171,26 @@ rollback() {
 # The 11:41:57 self-roll restarted pi.service 62s into a live turn the op
 # had just triggered; the turn died and the op's question sat unanswered
 # until a manual wake. A roll must not restart a lane mid-turn: wait for
-# an idle boundary — the newest session file must be QUIET for
+# an idle boundary - the newest session file must be QUIET for
 # JARATE_IDLE_QUIET_S. pi appends to the session file per message_end
 # (verified: dist/core/session-manager.js _persist -> appendFileSync on
 # message_end), so a live turn writes constantly; the only quiet stretch
 # inside a live turn is a single long LLM generation, which is why the
 # quiet window is generous (120s). Bounded: after JARATE_IDLE_WAIT_S the
-# roll proceeds anyway (a stuck agent must not block deploys forever —
+# roll proceeds anyway (a stuck agent must not block deploys forever -
 # the bridge-side #315 re-kick recovers any message a late kill still
 # loses). --force skips the wait entirely (the operator's override path).
 # Best-effort: no session files or an unreadable tree = no signal, and a
 # missing signal must never block a deploy.
+#
+# liveText signal (op 2026-12-15, the jimmy 22:01Z roll: the session had
+# been quiet 4+ min while the model was mid-generation, so the mtime gate
+# misread a live turn as idle and the restart killed it): the bridge
+# persists <home>/.tmp/live-placeholders.json; "liveText":{"..." (a JSON
+# OBJECT, not null) = a run is in flight (the bridge sets it at turn
+# start, clears it at run end). A liveText object therefore overrides the
+# mtime quiet window (the long-generation blind spot). A stale file
+# (crashed bridge) is bounded by the IDLE_WAIT_S deadline as before.
 IDLE_QUIET_S="${JARATE_IDLE_QUIET_S:-120}"
 IDLE_WAIT_S="${JARATE_IDLE_WAIT_S:-600}"
 IDLE_POLL_S="${JARATE_IDLE_POLL_S:-15}"
@@ -192,8 +201,10 @@ wait_idle_boundary() {
     return 0
   fi
   local sessions="$HOME/.pi/agent/sessions"
+  local placeholders="$HOME/.tmp/live-placeholders.json"
   local deadline=$(( $(date +%s) + IDLE_WAIT_S ))
   local quiet=0
+  local livetext="no"
   while :; do
     # Newest non-archived session file across the lane's cwds
     # (sessions/<cwd-dir>/*.jsonl; *.reset-* are rotation archives).
@@ -205,12 +216,20 @@ wait_idle_boundary() {
     fi
     mts="$(stat -c %Y "$newest" 2>/dev/null || echo 0)"
     quiet=$(( $(date +%s) - mts ))
-    if (( quiet >= IDLE_QUIET_S )); then
-      log "idle boundary: last session write ${quiet}s ago (>= ${IDLE_QUIET_S}s); restarting"
+    # The liveText signal: the object form ("liveText":{) = a run is in
+    # flight; the null form ("liveText":null) and a missing file = no
+    # signal (the mtime gate stands alone).
+    if [[ -f "$placeholders" ]] && grep -q '"liveText":{' "$placeholders" 2>/dev/null; then
+      livetext="yes"
+    else
+      livetext="no"
+    fi
+    if (( quiet >= IDLE_QUIET_S )) && [[ "$livetext" == "no" ]]; then
+      log "idle boundary: last session write ${quiet}s ago (>= ${IDLE_QUIET_S}s) and no live run; restarting"
       return 0
     fi
     if (( $(date +%s) >= deadline )); then
-      log "idle wait: lane still active after ${IDLE_WAIT_S}s (last write ${quiet}s ago); restarting anyway"
+      log "idle wait: lane still active after ${IDLE_WAIT_S}s (last write ${quiet}s ago, liveText=${livetext}); restarting anyway"
       return 0
     fi
     sleep "$IDLE_POLL_S"
