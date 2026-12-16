@@ -642,6 +642,148 @@ describe("queue control (harness shared with extension handlers A1/A2/A4)", () =
       expect(midTurnQueues.get("ch1")?.length ?? 0).toBe(0);
       delete process.env.PISCORD_INTERRUPT_STEP_TIMEOUT_MS;
     });
+
+    // #406 (the 2026-12-16 05:12Z janky incident): verbose 0 (the channel
+    // default - no forwardToolCalls in the harness settings) is the
+    // incident shape: the operator message in the fresh window got NO line
+    // for 105 s. The #396 hold class (hold active AND isIdle - no real run
+    // in flight; the compaction-settle or the fresh-window one-shot drain
+    // owns delivery, up to 5 min) is the one case where a HUMAN inbound
+    // gets the receipt ack anyway - the operator is waiting on the line,
+    // and "held" must not read as "lost". Machine wakes stay silent at
+    // every verbose level (#231); mid-real-run verbose 0 is unchanged
+    // (no hold, or a run in flight). The hold itself is untouched (no new
+    // turn, no interrupt, no window change); the ack line is deleted
+    // exactly once on delivery (the queuedAcks cleanup path).
+    const freshWindowStore = () => {
+      const storeDir = path.join(
+        process.env.HOME ?? tmp,
+        ".jarate",
+        "handovers",
+      );
+      fs.mkdirSync(storeDir, { recursive: true });
+      return storeDir;
+    };
+    const writeLatest = (storeDir: string, stamp: string) =>
+      fs.writeFileSync(path.join(storeDir, "latest.md"), `updated: ${stamp}\n`);
+    const ackPost = () =>
+      fetchCalls.find(
+        (c) =>
+          c.method === "POST" &&
+          String(JSON.parse(c.body).content).includes("[queued]"),
+      );
+    const flush = async () => {
+      for (let i = 0; i < 20; i++) await Promise.resolve();
+    };
+
+    test("#406: human inbound in the fresh window at verbose 0 posts the ack and is released at window expiry", async () => {
+      jest.useFakeTimers();
+      process.env.PISCORD_INTERRUPT_STEP_TIMEOUT_MS = String(10 * 60_000);
+      const storeDir = freshWindowStore();
+      writeLatest(storeDir, new Date().toISOString());
+      const before = sent.length;
+      await handleInbound(pi, inbound("do it", "h3"), ctx);
+      await flush();
+      // held: queued, no new turn…
+      expect(midTurnQueues.get("ch1")?.length).toBe(1);
+      expect(sent).toHaveLength(before);
+      // …but the #396 hold class is the queue's owner (isIdle - no real
+      // run), so the HUMAN inbound gets the receipt ack at verbose 0
+      const ack = ackPost();
+      expect(ack).toBeDefined();
+      expect(String(JSON.parse(ack!.body).content)).toContain(
+        "[queued] 1 in line",
+      );
+      // at the window expiry: the one-shot drain releases the line
+      jest.advanceTimersByTime(HANDOFF_FRESH_WINDOW_MS + 1000);
+      for (let i = 0; i < 10 && sent.length < before + 1; i++) {
+        jest.advanceTimersByTime(0);
+        await Promise.resolve();
+      }
+      expect(sent).toHaveLength(before + 1);
+      expect(String(sent[before].m.details.body)).toContain("do it");
+      expect(midTurnQueues.get("ch1")?.length ?? 0).toBe(0);
+      delete process.env.PISCORD_INTERRUPT_STEP_TIMEOUT_MS;
+    });
+
+    test("#406: machine-wake inbound in the fresh window at verbose 0 stays silent (#231, unchanged)", async () => {
+      jest.useFakeTimers();
+      process.env.PISCORD_INTERRUPT_STEP_TIMEOUT_MS = String(10 * 60_000);
+      const storeDir = freshWindowStore();
+      writeLatest(storeDir, new Date().toISOString());
+      const before = sent.length;
+      await handleInbound(
+        pi,
+        inbound(
+          "<embed>\nAuthor: pi-bg worker \u00b7 20261017-000000-1\nTitle: worker \u00b7 OK\nresult: test task\n</embed>",
+          "h4",
+        ),
+        ctx,
+      );
+      await flush();
+      // queued exactly as a human message is…
+      expect(midTurnQueues.get("ch1")?.length).toBe(1);
+      // …but NO "[queued]" post (machine wakes are silent at every
+      // verbose level, #231 - the ack exception is human-only)
+      expect(ackPost()).toBeUndefined();
+      // the release is unchanged: at window expiry the entry is delivered
+      jest.advanceTimersByTime(HANDOFF_FRESH_WINDOW_MS + 1000);
+      for (let i = 0; i < 10 && sent.length < before + 1; i++) {
+        jest.advanceTimersByTime(0);
+        await Promise.resolve();
+      }
+      expect(sent).toHaveLength(before + 1);
+      expect(midTurnQueues.get("ch1")?.length ?? 0).toBe(0);
+      delete process.env.PISCORD_INTERRUPT_STEP_TIMEOUT_MS;
+    });
+
+    test("#406: human inbound mid-real-run at verbose 0 stays silent (no hold, unchanged)", async () => {
+      const storeDir = freshWindowStore();
+      // a stale doc: no fresh window, and no compaction armed -> no hold
+      writeLatest(storeDir, new Date(Date.now() - 10 * 60_000).toISOString());
+      ctx.isIdle = () => false; // a real run is in flight
+      await handleInbound(pi, inbound("hello", "h5"), ctx);
+      await flush();
+      // queued for the re-wake…
+      expect(midTurnQueues.get("ch1")?.length).toBe(1);
+      // …but the existing verbose-0 silence holds (no ack post): the
+      // release is the run's agent_end, not a hold drain
+      expect(ackPost()).toBeUndefined();
+    });
+
+    test("#406: the verbose-0 hold ack is deleted exactly once on delivery", async () => {
+      await handlers.session_start?.(null, ctx); // configRoot for ack REST
+      jest.useFakeTimers();
+      process.env.PISCORD_INTERRUPT_STEP_TIMEOUT_MS = String(10 * 60_000);
+      const storeDir = freshWindowStore();
+      writeLatest(storeDir, new Date().toISOString());
+      const before = sent.length;
+      await handleInbound(pi, inbound("do it again", "h6"), ctx);
+      await flush();
+      const ackId = queuedAcks.get("h6")?.ackId;
+      expect(ackId).toBeDefined();
+      expect(ackPost()).toBeDefined();
+      // at the window expiry: the one-shot drain pops the entry, whose
+      // consumeQueuedAck deletes the line…
+      jest.advanceTimersByTime(HANDOFF_FRESH_WINDOW_MS + 1000);
+      for (let i = 0; i < 10 && sent.length < before + 1; i++) {
+        jest.advanceTimersByTime(0);
+        await Promise.resolve();
+      }
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(sent).toHaveLength(before + 1);
+      // …EXACTLY ONCE (the delivery's commitInbound re-consume finds the
+      // ack already gone - no double delete, no orphan line)
+      expect(
+        fetchCalls.filter(
+          (c) => c.method === "DELETE" && c.url.includes(`/messages/${ackId}`),
+        ),
+      ).toHaveLength(1);
+      expect(queuedAcks.get("h6")).toBeUndefined();
+      expect(midTurnQueues.get("ch1")?.length ?? 0).toBe(0);
+      delete process.env.PISCORD_INTERRUPT_STEP_TIMEOUT_MS;
+    });
   });
 });
 
