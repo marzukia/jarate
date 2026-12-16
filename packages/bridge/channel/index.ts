@@ -3632,11 +3632,11 @@ export async function handleInbound(
     // pure channel noise. The entry still queues (and re-wakes) exactly
     // as today; human inbounds keep the post (the line IS their ack).
     if (isBgInbound(msg)) return true;
-    // Verbose 0: queue acks + interrupt notifications are SILENT (Andryo
-    // 2026-10-20) - no "[queued] N in line" line, and the mid-run interrupt
-    // ticks only edit the ack message, so it stays silent too. The entry
-    // still queues (and re-wakes) exactly as today; verbose 1+ posts it.
-    if (verboseLevel(ch) === 0) return true;
+    // Verbose 0: queue acks are SILENT (Andryo 2026-10-20). The entry still
+    // queues (and re-wakes) exactly as today. #406: a HUMAN inbound in the
+    // #396 hold class (hold active AND isIdle: no real run in flight) gets
+    // the receipt ack anyway - otherwise "held" reads as "lost".
+    if (verboseLevel(ch) === 0 && !(hold && ctx.isIdle())) return true;
     sendDiscordMessage(ch, machine(`[queued] ${pos} in line`), {
       replyToMessageId: msg.messageId,
     })
