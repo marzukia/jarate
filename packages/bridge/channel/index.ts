@@ -3040,9 +3040,8 @@ export default function (pi: ExtensionAPI) {
         userStoppedRun,
         failurePostText,
       };
-      if (await noFinalsLegs(finals.length > 0, noFinalsDeps))
-        userStoppedRun = false;
-
+      if (await noFinalsLegs(finals, noFinalsDeps)) userStoppedRun = false;
+      if (finals.length === 0) return;
       for (const f of finals) {
         const text = stripNoReply(f.text);
         if (!text) {

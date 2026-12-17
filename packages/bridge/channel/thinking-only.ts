@@ -133,7 +133,10 @@ export function thinkingOnlyReset(stateDir: string, channelId: string): void {
  * Returns true when userStoppedRun must be reset: the visible-output
  * path and the A2 leg. The guard leg returns false (a guard-fire run
  * keeps userStoppedRun for the next turn_start reset - the original
- * index.ts semantics).
+ * index.ts semantics). The caller early-returns when finals.length === 0
+ * (the original branch's `return;` - the no-finals path never reached
+ * the ackUpTo leg, the #380 I1 ack invariant: a posted FINAL answers
+ * every unacked ledger inbound, and a silent run has no final).
  *
  * User-stop scoping (t4083 minor 2): a user-stopped thinking-only run
  * is operator intent - the class line posts for visibility, but there
@@ -171,13 +174,13 @@ export interface NoFinalsLegs {
 }
 
 export async function noFinalsLegs(
-  hasFinals: boolean,
+  finals: unknown[],
   d: NoFinalsLegs,
 ): Promise<boolean> {
-  if (hasFinals) {
+  if (finals.length > 0) {
     // #410: visible output (an agent_end final) breaks the silent-run chain.
     thinkingOnlyReset(d.stateDir, d.channelId);
-    return true;
+    return true; // the caller resets userStoppedRun (the original leg).
   }
   const visibleOut = runHadVisibleOutput(d.msgs, d.earlySent);
   if (visibleOut) thinkingOnlyReset(d.stateDir, d.channelId);
@@ -194,7 +197,7 @@ export async function noFinalsLegs(
             `[channel] thinking-only class line failed: ${sanitizeSensitiveText(r.error || "")}`,
           );
       } catch {}
-      return false;
+      return false; // no reset: the guard-fire path kept userStoppedRun
     }
     const n = thinkingOnlyBump(d.stateDir, d.channelId);
     const action = thinkingOnlyAction(n);
@@ -218,7 +221,7 @@ export async function noFinalsLegs(
         "thinking-only nudge",
         NUDGE_BODY,
       );
-    return false;
+    return false; // no reset: the guard-fire path kept userStoppedRun
   }
   // A2: surface silent run failures (a model/API error with an
   // empty-text failure message ends the run with no channel output).
@@ -232,5 +235,5 @@ export async function noFinalsLegs(
         );
     } catch {}
   }
-  return true;
+  return true; // the caller resets userStoppedRun (the original A2 leg).
 }

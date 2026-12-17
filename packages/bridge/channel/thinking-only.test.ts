@@ -205,27 +205,27 @@ describe("noFinalsLegs (the agent_end wiring, the t4083 size-gate move)", () => 
     }
   };
 
-  test("hasFinals: the visible-output path resets the counter, returns true", async () => {
+  test("hasFinals: the visible-output path resets the counter, returns true (the reset decision)", async () => {
     thinkingOnlyBump(tmp, "ch-leg");
     thinkingOnlyBump(tmp, "ch-leg");
-    expect(await noFinalsLegs(true, deps())).toBe(true);
+    expect(await noFinalsLegs([1], deps())).toBe(true); // the caller resets userStoppedRun
     expect(counterCount()).toBe(0); // reset to 0 (pre-bumped to 2 first)
     expect(sent.length).toBe(0);
   });
 
-  test("a silent thinking-only run: class line + bump + nudge, returns false", async () => {
-    const ok = await noFinalsLegs(false, deps({ msgs: thinkingOnlyMsgs() }));
-    expect(ok).toBe(false);
+  test("a silent thinking-only run: class line + bump + nudge, returns false (no reset)", async () => {
+    const ok = await noFinalsLegs([], deps({ msgs: thinkingOnlyMsgs() }));
+    expect(ok).toBe(false); // the guard-fire path kept userStoppedRun (the original semantics)
     expect(sent[0]).toContain("[thinking-only stop]");
     expect(sent[0]).toContain(`re-wake 1/${MAX_REWAKES}`);
     expect(nudges.length).toBe(1);
     expect(counterCount()).toBe(1);
   });
 
-  test("the (MAX+1)th silent run: 'lane left for roll', no nudge", async () => {
+  test("the (MAX+1)th silent run: 'lane left for roll', no nudge, no reset", async () => {
     thinkingOnlyBump(tmp, "ch-leg");
     thinkingOnlyBump(tmp, "ch-leg");
-    const ok = await noFinalsLegs(false, deps({ msgs: thinkingOnlyMsgs() }));
+    const ok = await noFinalsLegs([], deps({ msgs: thinkingOnlyMsgs() }));
     expect(ok).toBe(false);
     expect(sent[0]).toContain("lane left for roll");
     expect(nudges.length).toBe(0);
@@ -233,7 +233,7 @@ describe("noFinalsLegs (the agent_end wiring, the t4083 size-gate move)", () => 
 
   test("a queued re-wake suppresses the nudge (rewakeStarted)", async () => {
     const ok = await noFinalsLegs(
-      false,
+      [],
       deps({ msgs: thinkingOnlyMsgs(), rewakeStarted: true }),
     );
     expect(ok).toBe(false);
@@ -241,9 +241,9 @@ describe("noFinalsLegs (the agent_end wiring, the t4083 size-gate move)", () => 
     expect(nudges.length).toBe(0);
   });
 
-  test("a user-stopped thinking-only run: class line only, no bump, no nudge (the /stop scoping)", async () => {
+  test("a user-stopped thinking-only run: class line only, no bump, no nudge, no reset (the /stop scoping)", async () => {
     const ok = await noFinalsLegs(
-      false,
+      [],
       deps({ msgs: thinkingOnlyMsgs(), userStoppedRun: true }),
     );
     expect(ok).toBe(false);
@@ -252,30 +252,30 @@ describe("noFinalsLegs (the agent_end wiring, the t4083 size-gate move)", () => 
     expect(counterCount()).toBe(0); // no bump: the counter file was never written
   });
 
-  test("A2: a failure post returns true", async () => {
+  test("A2: a failure post returns true (the reset decision)", async () => {
     const ok = await noFinalsLegs(
-      false,
+      [],
       deps({ failurePostText: () => "model error" }),
     );
     expect(ok).toBe(true);
     expect(sent[0]).toBe("model error");
   });
 
-  test("a visible output in the branch resets and falls through to A2", async () => {
+  test("a visible output in the branch resets the counter, falls through to A2, returns true", async () => {
     thinkingOnlyBump(tmp, "ch-leg");
     thinkingOnlyBump(tmp, "ch-leg");
     const m = asst([{ type: "thinking", thinking: "x" }]);
     const ws = new WeakSet<object>();
     ws.add(m);
-    const ok = await noFinalsLegs(false, deps({ msgs: [m], earlySent: ws }));
-    expect(ok).toBe(true);
+    const ok = await noFinalsLegs([], deps({ msgs: [m], earlySent: ws }));
+    expect(ok).toBe(true); // the A2 path resets userStoppedRun
     expect(counterCount()).toBe(0); // reset, no bump (visibleOut)
     expect(sent.length).toBe(0);
   });
 
   test("a failed send does not throw", async () => {
     const ok = await noFinalsLegs(
-      false,
+      [],
       deps({
         msgs: thinkingOnlyMsgs(),
         send: async () => ({ success: false, error: "boom" }),
