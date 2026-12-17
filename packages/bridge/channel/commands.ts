@@ -72,6 +72,7 @@ import {
   settleCompactNoOp,
   settleCompactTick,
 } from "./live";
+import { saveModelDefault } from "./model-default";
 import { isPiCompactInFlight } from "./pi-compact-guard";
 import {
   clearQueuedInbound,
@@ -210,8 +211,7 @@ export function channelError(e: unknown): string | null {
         ? (e as Error).message
         : String(e);
   const hay = `${name}\n${code}\n${msg}`;
-  // Aborted: DOMException "AbortError", the pi stream layer's "This
-  // operation was aborted", the bash tool's "Command aborted".
+  // Aborted: DOMException "AbortError", the pi stream layer's "This operation was aborted", the bash tool's "Command aborted".
   if (name === "AbortError" || /abort/i.test(hay)) return null;
   if (
     name === "TimeoutError" ||
@@ -258,8 +258,7 @@ export function failurePostText(
   if (last.stopReason === "error" || (last.stopReason === "aborted" && err)) {
     const t = channelError(err);
     if (t === null) return null;
-    // Bare chat one-liner - plain words, no tag (machine output only,
-    // Andryo 2026-10-20).
+    // Bare chat one-liner - plain words, no tag (machine output only, Andryo 2026-10-20).
     return `${t || "run failed"}`;
   }
   return null;
@@ -1258,6 +1257,7 @@ export async function runChannelCommand(
       }
       if (!found) return { immediate: machine(`[!] model not found: ${req}`) };
       const ok = await pi.setModel(found);
+      if (ok) saveModelDefault(found.provider, found.id);
       return {
         immediate: machine(
           ok
