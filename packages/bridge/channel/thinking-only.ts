@@ -28,7 +28,9 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { atomicWriteJson } from "./durable-store";
+import { sanitizeSensitiveText } from "./sanitize";
 
 /** Max re-wakes per consecutive silent-run chain (the loop guard). */
 export const MAX_REWAKES = 2;
@@ -120,4 +122,115 @@ export function thinkingOnlyReset(stateDir: string, channelId: string): void {
   } catch {
     // best effort: a stale counter only costs one extra re-wake
   }
+}
+
+/**
+ * The agent_end "no finals" legs (#410 guard + A2 failure post + the
+ * visible-output reset), wired from index.ts. Moved out of index.ts by
+ * the size gate (the ratchet only shrinks - the t4083 review finding:
+ * GROWTH index.ts 3862 > budget 3815).
+ *
+ * Returns true when userStoppedRun must be reset: the visible-output
+ * path and the A2 leg. The guard leg returns false (a guard-fire run
+ * keeps userStoppedRun for the next turn_start reset - the original
+ * index.ts semantics).
+ *
+ * User-stop scoping (t4083 minor 2): a user-stopped thinking-only run
+ * is operator intent - the class line posts for visibility, but there
+ * is no counter bump and no nudge (a re-wake would resurrect a turn
+ * the operator stopped; /stop semantics preserved).
+ *
+ * Known limitation (t4083 minor 3, out of scope - the #410 secondary
+ * finding): the counter read-modify-write is not atomic ACROSS two
+ * bridge processes (the dual-process overlap class); within one
+ * process the tmp+rename write is atomic.
+ */
+export interface NoFinalsLegs {
+  msgs: unknown[];
+  stateDir: string;
+  channelId: string;
+  earlySent: WeakSet<object>;
+  send: (
+    text: string,
+    replyTo?: string,
+  ) => Promise<{ success: boolean; error?: string }>;
+  sendToPi: (
+    pi: ExtensionAPI,
+    channelId: string,
+    text: string,
+    title: string,
+    displayBody: string,
+  ) => boolean;
+  pi: ExtensionAPI;
+  rewakeStarted: boolean;
+  userStoppedRun: boolean;
+  failurePostText: (
+    messages: unknown[],
+    userStoppedRun: boolean,
+  ) => string | null;
+}
+
+export async function noFinalsLegs(
+  hasFinals: boolean,
+  d: NoFinalsLegs,
+): Promise<boolean> {
+  if (hasFinals) {
+    // #410: visible output (an agent_end final) breaks the silent-run chain.
+    thinkingOnlyReset(d.stateDir, d.channelId);
+    return true;
+  }
+  const visibleOut = runHadVisibleOutput(d.msgs, d.earlySent);
+  if (visibleOut) thinkingOnlyReset(d.stateDir, d.channelId);
+  if (!visibleOut && detectThinkingOnlyStop(d.msgs)) {
+    if (d.userStoppedRun) {
+      // A user-stopped thinking-only run: the stop is operator intent -
+      // the class line only (visibility), no counter bump, no nudge.
+      try {
+        const r = await d.send(
+          `[thinking-only stop] user-stopped turn ended without visible output (jarate #410); no re-wake`,
+        );
+        if (!r.success)
+          console.error(
+            `[channel] thinking-only class line failed: ${sanitizeSensitiveText(r.error || "")}`,
+          );
+      } catch {}
+      return false;
+    }
+    const n = thinkingOnlyBump(d.stateDir, d.channelId);
+    const action = thinkingOnlyAction(n);
+    const line =
+      `[thinking-only stop] the turn ended without visible output (jarate #410); ` +
+      (action === "rewake"
+        ? `re-wake ${n}/${MAX_REWAKES}`
+        : "lane left for roll");
+    try {
+      const r = await d.send(line);
+      if (!r.success)
+        console.error(
+          `[channel] thinking-only class line failed: ${sanitizeSensitiveText(r.error || "")}`,
+        );
+    } catch {}
+    if (action === "rewake" && !d.rewakeStarted)
+      d.sendToPi(
+        d.pi,
+        d.channelId,
+        NUDGE_TEXT,
+        "thinking-only nudge",
+        NUDGE_BODY,
+      );
+    return false;
+  }
+  // A2: surface silent run failures (a model/API error with an
+  // empty-text failure message ends the run with no channel output).
+  const failText = d.failurePostText(d.msgs, d.userStoppedRun);
+  if (failText) {
+    try {
+      const r = await d.send(failText);
+      if (!r.success)
+        console.error(
+          `[channel] error post failed: ${sanitizeSensitiveText(r.error || "")}`,
+        );
+    } catch {}
+  }
+  return true;
 }
