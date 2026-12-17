@@ -182,6 +182,16 @@ import {
   markTaskClaimed,
 } from "./tasks";
 import {
+  detectThinkingOnlyStop,
+  MAX_REWAKES,
+  NUDGE_BODY,
+  NUDGE_TEXT,
+  runHadVisibleOutput,
+  thinkingOnlyAction,
+  thinkingOnlyBump,
+  thinkingOnlyReset,
+} from "./thinking-only";
+import {
   defaultHome,
   extractTodoLines,
   fit,
@@ -2977,6 +2987,7 @@ export default function (pi: ExtensionAPI) {
       // (non-held) - cross-channel entries are rescued by the interrupt cancel
       // branch's re-wake kick (runMidRunInterrupt); held channels are skipped
       // by popOldestQueuedInbound. Nothing is lost or double-sent.
+      let rewakeStarted = false;
       if (interruptingChannels.size > 0) {
         console.log(
           `[channel] re-wake deferred: interrupt in flight (${[...interruptingChannels].join(", ")})`,
@@ -2989,6 +3000,7 @@ export default function (pi: ExtensionAPI) {
           );
           try {
             await handleInbound(pi, queued.msg, ctx, true);
+            rewakeStarted = true;
           } catch (e) {
             console.error("[channel] re-wake failed:", sanitizeUnknownValue(e));
           }
@@ -3026,6 +3038,39 @@ export default function (pi: ExtensionAPI) {
       };
 
       if (finals.length === 0) {
+        // #410: thinking-only stop guard (deterministic, structural): the
+        // run's last assistant message ended mid-thinking (no text block,
+        // no toolCall block, a thinking block or reasoning tokens) and the
+        // run produced no visible output (no agent_end finals - this
+        // branch - and no live-forwarded step-finals). Without this leg
+        // the run settles silently (failurePostText below is null for a
+        // clean stop): the 3x 2026-12-17 class (jimmy). Post the visible
+        // class line + re-wake with the deterministic nudge (bounded per
+        // channel by the persisted counter; a queued re-wake already
+        // starting the next run makes the nudge redundant).
+        const msgs = event.messages ?? [];
+        const toStateDir = path.join(ctx.cwd, ".tmp");
+        const visibleOut = runHadVisibleOutput(msgs, earlySent);
+        if (visibleOut) thinkingOnlyReset(toStateDir, ch.id);
+        if (!visibleOut && detectThinkingOnlyStop(msgs)) {
+          const n = thinkingOnlyBump(toStateDir, ch.id);
+          const action = thinkingOnlyAction(n);
+          const line =
+            `[thinking-only stop] the turn ended without visible output (jarate #410); ` +
+            (action === "rewake"
+              ? `re-wake ${n}/${MAX_REWAKES}`
+              : "lane left for roll");
+          try {
+            const r = await send(line);
+            if (!r.success)
+              console.error(
+                `[channel] thinking-only class line failed: ${sanitizeSensitiveText(r.error || "")}`,
+              );
+          } catch {}
+          if (action === "rewake" && !rewakeStarted)
+            sendToPi(pi, ch.id, NUDGE_TEXT, "thinking-only nudge", NUDGE_BODY);
+          return;
+        }
         // Surface silent run failures (A2): without this, a model/API error
         // (empty-text failure message) ends the run with no channel output.
         const failText = failurePostText(event.messages ?? [], userStoppedRun);
@@ -3041,6 +3086,8 @@ export default function (pi: ExtensionAPI) {
         }
         return;
       }
+      // #410: visible output (an agent_end final) breaks the silent-run chain.
+      thinkingOnlyReset(path.join(ctx.cwd, ".tmp"), ch.id);
       userStoppedRun = false;
 
       for (const f of finals) {
