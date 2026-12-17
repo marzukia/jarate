@@ -117,6 +117,7 @@ import {
   truncateLiveText,
   unlinkLivePlaceholders,
 } from "./live";
+import { applyPersistedModelDefault } from "./model-default";
 import { stripNoReply } from "./no-reply";
 import {
   armPiCompact,
@@ -1599,11 +1600,10 @@ export default function (pi: ExtensionAPI) {
     workspaceRoot = ctx.cwd;
     configRoot = ctx.cwd;
     channels = loadChannelConfig(ctx.cwd);
-    // #39/#10: per-channel runtime state (hold flags, verbosity) reloads
-    // from <cwd>/.tmp/channel-state.json on every session start (the same
-    // file the Discord cursor persists to; see discord.ts).
+    // #39/#10: per-channel runtime state (hold flags, verbosity) reloads from <cwd>/.tmp/channel-state.json on every session start (the same file the Discord cursor persists to; see discord.ts).
     setRuntimeStateDir(path.join(ctx.cwd, ".tmp"));
     ensureRuntimeStateLoaded();
+    applyPersistedModelDefault(pi, ctx); // #408: the /model pick survives compaction/restart (fire-and-forget; the startup model is kept on any fallback)
 
     const enabled = channels.filter((c) => c.enabled);
     if (enabled.length === 0) return;
