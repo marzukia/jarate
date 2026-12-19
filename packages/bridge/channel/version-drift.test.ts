@@ -142,6 +142,19 @@ describe("version-drift: the startup parity check", () => {
     expect(calls[0].message).toContain("0000000"); // the pinned short SHA
   });
 
+  test("mismatch + URL ending /api/fleet = normalized base, page to <base>/fleet/say (#401: the deployed conf shape)", async () => {
+    await freshCheck();
+    const calls: PageCall[] = [];
+    pinTo("0".repeat(40));
+    process.env.JARATE_INBOX_URL = "http://127.0.0.1:18001/api/fleet";
+    process.env.JARATE_INBOX_KEY = "test-agent-key";
+    withHttp(200, calls);
+    const r = await checkVersionDrift();
+    expect(r?.status).toBe("drift-paged");
+    expect(calls.length).toBe(1);
+    expect(calls[0].url).toBe("http://127.0.0.1:18001/api/fleet/say"); // the /api/fleet base normalizes to /api, then /fleet/say is appended (no double fleet)
+  });
+
   test("page failure (4xx) = drift-page-failed, never thrown", async () => {
     await freshCheck();
     const calls: PageCall[] = [];
