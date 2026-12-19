@@ -31,10 +31,12 @@ import { getDefaultChannel, loadChannelConfig } from "./types";
 let tmp = "";
 let log: string[];
 let origLog: typeof console.log;
+let originalXdg: string | undefined;
 
 beforeEach(() => {
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), "jarate-backstop-"));
   process.env.HOME = tmp;
+  originalXdg = process.env.XDG_RUNTIME_DIR;
   process.env.XDG_RUNTIME_DIR = "/run/user/0";
   // enabled is driven by the PROJECT settings file (the house pattern
   // the handover settings tests use; the env override is flaky under
@@ -66,7 +68,8 @@ afterEach(() => {
   });
   resetVisibilityForTest();
   delete process.env.HANDOVER_ENABLED;
-  delete process.env.XDG_RUNTIME_DIR;
+  if (originalXdg === undefined) delete process.env.XDG_RUNTIME_DIR;
+  else process.env.XDG_RUNTIME_DIR = originalXdg;
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
