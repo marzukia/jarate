@@ -57,7 +57,6 @@ export type CompactFailureAction =
   | "ignored"
   | "active"
   | "unsupported"
-  | "handoff-disabled"
   | "no-session"
   | "no-preparation"
   | "handover-failed";
@@ -161,14 +160,19 @@ function currentCompactAttempt(ctx: ExtensionContext): CompactAttempt | null {
         return [];
       }
     });
-    const usage = ctx.getContextUsage?.();
+    let tokensBefore = 0;
+    try {
+      tokensBefore = ctx.getContextUsage?.()?.tokens ?? 0;
+    } catch {
+      tokensBefore = 0;
+    }
     return {
       preparation: {
         firstKeptEntryId: "",
         messagesToSummarize: messages,
         turnPrefixMessages: [],
         isSplitTurn: false,
-        tokensBefore: usage?.tokens ?? 0,
+        tokensBefore,
         fileOps: {
           read: new Set<string>(),
           written: new Set<string>(),
@@ -192,19 +196,33 @@ function restartWithHandover(
   ch: ChannelConfig,
   live: string,
 ): void {
-  const placeholderP = beginRestartOp(
-    pi,
-    ctx,
-    ch,
-    "handoff",
-    "handing-off",
-    "compaction failed -> handover + restart",
-    { seeded: false },
-  );
-  scheduleOpShutdown(pi, ctx, ch, placeholderP, () => {
-    moveSessionFileAside(ctx, live);
-    archiveStaleSessions(live);
-  });
+  // A manual ctx.compact onError belt runs after session_compact_failed and
+  // calls clearCompacting. Open the restart op on the next macrotask so that
+  // belt cannot erase the new handing-off window (the #391 defer pattern).
+  setTimeout(() => {
+    try {
+      const placeholderP = beginRestartOp(
+        pi,
+        ctx,
+        ch,
+        "handoff",
+        "handing-off",
+        "compaction failed -> handover + restart",
+        { seeded: false },
+      );
+      scheduleOpShutdown(pi, ctx, ch, placeholderP, () => {
+        moveSessionFileAside(ctx, live);
+        archiveStaleSessions(live);
+      });
+    } catch (e) {
+      console.error(
+        "[handoff] #412 restart op failed:",
+        sanitizeUnknownValue(e),
+      );
+    } finally {
+      recovering.delete(ch.id);
+    }
+  }, 0);
 }
 
 /** Recover one failed compaction. Returns a terminal action for the wake
@@ -220,6 +238,7 @@ export async function recoverCompactFailure(
 ): Promise<CompactFailureResult> {
   let channel: ChannelConfig | null = ch;
   let locked = false;
+  let deferredRestart = false;
   try {
     if (!isCompactFailure(event)) return { action: "ignored" };
     channel ??= getDefaultChannel(loadChannelConfig(ctx.cwd)) ?? null;
@@ -228,8 +247,9 @@ export async function recoverCompactFailure(
       return { action: "active" };
     if (recovering.has(channel.id)) return { action: "in-flight" };
     if (!process.env.XDG_RUNTIME_DIR) return { action: "unsupported" };
+    // Failure recovery deliberately forces a handover even when routine
+    // handoff is disabled; the #384 caps and store settings still apply.
     const settings = resolveHandoffSettings(ctx.cwd);
-    if (!settings.enabled) return { action: "handoff-disabled" };
     const live = safeSessionFile(ctx);
     if (!live) return { action: "no-session" };
     const snapshot = attempt ?? currentCompactAttempt(ctx);
@@ -245,14 +265,17 @@ export async function recoverCompactFailure(
       instructions: snapshot.customInstructions,
     });
     if (deps.restart) deps.restart({ pi, ctx, ch: channel, live });
-    else restartWithHandover(pi, ctx, channel, live);
+    else {
+      restartWithHandover(pi, ctx, channel, live);
+      deferredRestart = true;
+    }
     return { action: "restart" };
   } catch (e) {
     const error = sanitizeUnknownValue(e);
     console.error("[handoff] #412 compaction recovery failed:", error);
     return { action: "handover-failed", error };
   } finally {
-    if (locked && channel) recovering.delete(channel.id);
+    if (locked && channel && !deferredRestart) recovering.delete(channel.id);
   }
 }
 

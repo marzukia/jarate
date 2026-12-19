@@ -12,12 +12,14 @@ import {
   isCompactFailure,
   isCompactFailureNotice,
   isCompactFailureWake,
+  recoverCompactFailure,
   recoverCompactFailureWake,
   rememberCompactAttempt,
   resetCompactFailureGuardForTest,
 } from "./compact-failure-guard";
-import { clearAllCompacting } from "./index";
+import { clearAllCompacting, opWindowLabel } from "./index";
 import { settlePiCompact } from "./pi-compact-guard";
+import { setSystemdRestartHookForTest } from "./restart-ops";
 
 isolateHomeForTests();
 
@@ -58,6 +60,8 @@ beforeEach(() => {
       contextWindow: 524_000,
       percent: 99,
     }),
+    isIdle: () => true,
+    shutdown: () => {},
   };
   ch = {
     id: "ch1",
@@ -81,6 +85,7 @@ afterEach(() => {
   clearAllCompacting();
   settlePiCompact();
   resetCompactFailureGuardForTest();
+  setSystemdRestartHookForTest(null);
   if (originalXdg === undefined) delete process.env.XDG_RUNTIME_DIR;
   else process.env.XDG_RUNTIME_DIR = originalXdg;
 });
@@ -184,6 +189,22 @@ describe("compact-failure recovery (#412)", () => {
     expect(builds).toHaveLength(1);
     expect(builds[0].preparation.tokensBefore).toBe(520_000);
     expect(restarts).toHaveLength(1);
+  });
+
+  test("the real restart op opens after the manual onError belt", async () => {
+    setSystemdRestartHookForTest(() => {});
+    const result = await recoverCompactFailure(
+      pi,
+      ctx,
+      { reason: "manual", errorMessage: TOKEN_CAP, aborted: false },
+      ch,
+      attempt(),
+      { buildHandover: async () => "handover" },
+    );
+    expect(result.action).toBe("restart");
+    expect(opWindowLabel("ch1")).toBeNull();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(opWindowLabel("ch1")).toBe("handing-off");
   });
 
   test("normal wakes and a normal failed-settle no-op do not recover", async () => {
