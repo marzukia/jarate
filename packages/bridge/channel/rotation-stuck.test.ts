@@ -151,11 +151,12 @@ describe("#315 scope C: compacting window close + stuck-label timeout", () => {
     fs.rmSync(tmp, { recursive: true, force: true });
   });
   // A bounded fake-timer flush for the deferred gate (0ms timer) + the
-  // async maybeHandoffRestart: virtual 0ms steps interleaved with real
-  // loop turns, exiting when cond() holds.
+  // async maybeHandoffRestart: virtual 1ms steps interleaved with real
+  // loop turns, exiting when cond() holds. Advancing by 0 does not fire
+  // a nested 0ms timer under Bun 1.5 fake timers.
   const flushUntil = async (cond: () => boolean, budgetMs = 5000) => {
     for (let used = 0; used < budgetMs && !cond(); used += 1) {
-      jest.advanceTimersByTime(0);
+      jest.advanceTimersByTime(1);
       await new Promise<void>((r) => setImmediate(r));
     }
   };
