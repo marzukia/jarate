@@ -44,6 +44,13 @@ import {
   startCompact,
 } from "./commands";
 import { autoCompactGateBlocked, noteAutoCompact } from "./compact-breaker";
+import {
+  clearCompactAttempt,
+  compactFailureHandler,
+  isCompactFailureWake,
+  recoverCompactFailureWake,
+  rememberCompactAttempt,
+} from "./compact-failure-guard";
 import { inboundHold } from "./compact-hold";
 import {
   connectDiscord,
@@ -2732,30 +2739,19 @@ export default function (pi: ExtensionAPI) {
     }
     return err === null;
   };
-  // A compaction settled (success or failure): close the window, then
-  // flush a /compact queued behind it. Clear BEFORE the flush: a flushed
-  // /compact re-opens the window for its own channel and must not be
-  // swept by this settle. When no new compaction started, drain whatever
-  // was queued behind the window (no agent_end fires on its own while pi
-  // is idle, so queued inbounds would stall otherwise).
-  const settleCompacting = async (ctx: ExtensionContext): Promise<void> => {
+  const settleCompacting = async (
+    ctx: ExtensionContext,
+    beforeFlush?: () => Promise<boolean>,
+  ): Promise<void> => {
     settlePiCompact();
     for (const id of [...compactingChannels.keys()]) clearCompacting(id);
+    if (beforeFlush && (await beforeFlush())) return;
     const started = await flushPendingCompact(ctx);
     if (started) return;
-    // Drain on BOTH settle paths, but deferred one macrotask. pi's SUCCESS
-    // path emits session_compact BEFORE clearing its own compaction state
-    // (agent-session.js: emit, then _clearManualCompactionState), and the
-    // extension runner awaits the handler inside the emit — so at event
-    // time ctx.isIdle() is still false there, and a synchronous drain
-    // bails (the queued message then stalls until the next inbound). The
-    // failure path clears state before emitting, so the deferral is
-    // harmless there. By the time the timer fires pi has cleared state
-    // and isIdle() is true; if a run started in between, the drain
-    // no-ops and that run's agent_end owns delivery.
     setTimeout(() => drainQueuedAfterCompact(pi, ctx), 0);
   };
   pi.on("session_compact", (_event, ctx) => {
+    clearCompactAttempt();
     // Async (the flushed /compact posts its placeholder first): fire-and-forget so the emit is never held; the drain is deferred.
     settleCompacting(ctx).catch((e) =>
       console.error(
@@ -2774,14 +2770,7 @@ export default function (pi: ExtensionAPI) {
     // compact rotates the session so /usage turns reset to 0 (issue #85).
     handoffRestartForSize(pi, ctx);
   });
-  pi.on("session_compact_failed", (_event, ctx) => {
-    settleCompacting(ctx).catch((e) =>
-      console.error(
-        "[channel] settle compacting failed:",
-        sanitizeUnknownValue(e),
-      ),
-    );
-  });
+  pi.on("session_compact_failed", compactFailureHandler(pi, settleCompacting));
 
   // ─── Handover compaction (mechanism A, design v2, PR1) ────────────────
   // A qualifying compaction returns a DURABLE handover doc as pi's custom
@@ -2793,6 +2782,7 @@ export default function (pi: ExtensionAPI) {
   // deterministic (no LLM call); a throw → undefined → pi falls back to
   // the built-in compact (console.error in the catch below).
   pi.on("session_before_compact", (event, ctx) => {
+    rememberCompactAttempt(event);
     if (event.reason !== "manual") {
       armPiCompact();
       noteAutoCompact(ctx.cwd, lastActiveChannel); // #384 guard D
@@ -3455,6 +3445,15 @@ export async function handleInbound(
     if (ch?.type === "discord" && msg.messageId)
       suppressAutoReact(msg.messageId);
   };
+
+  if (
+    isCompactFailureWake(msg) &&
+    (await recoverCompactFailureWake(pi, ctx, msg, ch))
+  ) {
+    inboxRec.consume("live: compact-failure guard");
+    noAck();
+    return;
+  }
 
   const cmd = matchCommand(rawBody);
   if (cmd) {
