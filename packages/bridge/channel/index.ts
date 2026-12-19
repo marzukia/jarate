@@ -181,6 +181,7 @@ import {
   formatTaskPrompt,
   markTaskClaimed,
 } from "./tasks";
+import { noFinalsLegs } from "./thinking-only";
 import {
   defaultHome,
   extractTodoLines,
@@ -2977,6 +2978,7 @@ export default function (pi: ExtensionAPI) {
       // (non-held) - cross-channel entries are rescued by the interrupt cancel
       // branch's re-wake kick (runMidRunInterrupt); held channels are skipped
       // by popOldestQueuedInbound. Nothing is lost or double-sent.
+      let rewakeStarted = false;
       if (interruptingChannels.size > 0) {
         console.log(
           `[channel] re-wake deferred: interrupt in flight (${[...interruptingChannels].join(", ")})`,
@@ -2989,6 +2991,7 @@ export default function (pi: ExtensionAPI) {
           );
           try {
             await handleInbound(pi, queued.msg, ctx, true);
+            rewakeStarted = true;
           } catch (e) {
             console.error("[channel] re-wake failed:", sanitizeUnknownValue(e));
           }
@@ -3025,24 +3028,20 @@ export default function (pi: ExtensionAPI) {
         return sendFinalWithFiles(ch, text, files, replyTo);
       };
 
-      if (finals.length === 0) {
-        // Surface silent run failures (A2): without this, a model/API error
-        // (empty-text failure message) ends the run with no channel output.
-        const failText = failurePostText(event.messages ?? [], userStoppedRun);
-        userStoppedRun = false;
-        if (failText) {
-          try {
-            const r = await send(failText);
-            if (!r.success)
-              console.error(
-                `[channel] error post failed: ${sanitizeSensitiveText(r.error || "")}`,
-              );
-          } catch {}
-        }
-        return;
-      }
-      userStoppedRun = false;
-
+      const noFinalsDeps = {
+        msgs: event.messages ?? [],
+        stateDir: path.join(ctx.cwd, ".tmp"),
+        channelId: ch.id,
+        earlySent,
+        send,
+        sendToPi,
+        pi,
+        rewakeStarted,
+        userStoppedRun,
+        failurePostText,
+      };
+      if (await noFinalsLegs(finals, noFinalsDeps)) userStoppedRun = false;
+      if (finals.length === 0) return;
       for (const f of finals) {
         const text = stripNoReply(f.text);
         if (!text) {
