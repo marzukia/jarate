@@ -1002,17 +1002,17 @@ export function renderDeterministic(
   const or = (s: string) => (s.trim() ? s.trim() : "(none)");
   return [
     header,
-    `## Transcript (current state first)\n${or(transcript)}`,
-    `## References\n${renderReferences(state)}`,
-    // #380 (I2): the operator-instructions section is positionally BEFORE
-    // "## State" — a recent operator instruction outranks the board state.
+    // #395: recent operator turns outrank the board and the raw transcript
+    // in pi's compaction context (the Polly school-comparison/WoW replay).
     `## Operator instructions (recent)\n${
       state.operatorInstructions.length
         ? state.operatorInstructions.join("\n")
         : "(none)"
     }`,
-    `## State\n${renderState(state)}`,
     `## Last user asks\n${renderLastAsks(state)}`,
+    `## State\n${renderState(state)}`,
+    `## References\n${renderReferences(state)}`,
+    `## Transcript (current state first)\n${or(transcript)}`,
     `## Last sent message\n${or(state.lastSent)}`,
     renderFileTags(state),
   ].join("\n\n");

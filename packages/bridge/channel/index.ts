@@ -73,7 +73,6 @@ import {
   sendDiscordMessage,
   sendDiscordMessageWithFiles,
   sendDiscordTyping,
-  setChannelCursor,
   setDiscordInteractionHandler,
   setDiscordPresenceActivity,
   startSlashReput,
@@ -131,6 +130,7 @@ import {
   isPiCompactInFlight,
   settlePiCompact,
 } from "./pi-compact-guard";
+import { schedulePostCompactWake } from "./post-compact-wake";
 import {
   amnesiaRequeue,
   clearQueuedInbound,
@@ -165,7 +165,9 @@ import {
   scanUndeliveredBgInbounds,
   setCurrentSessionFile,
 } from "./restart-queue";
-import { runRestartWake, writeCleanStop } from "./restart-wake";
+import { writeCleanStop } from "./restart-wake";
+import { launchRestartWakeWithReplay } from "./restart-wake-runner";
+import { recordRewakeReplay } from "./rewake-replay";
 import {
   armRotationStaleWatch,
   clearRotationStaleWatch,
@@ -534,10 +536,10 @@ export interface CompactingEntry {
   timer: ReturnType<typeof setTimeout> | null;
   /** Which op owns the window (status display + tick text). */
   label: OpLabel;
-  /** Discord cursor captured at window open; restart-class ops rewind to
-   *  it before shutdown so inbounds delivered during the op replay after
-   *  the respawn instead of dying with the process. Null for compaction
-   *  (no process restart, no replay needed). */
+  /** Discord cursor captured at window open. Restart-class ops retain it
+   *  as the replay marker; #395 keeps the receipt cursor and uses the
+   *  durable pending queue instead of rewinding into the full op window.
+   *  Null for compaction (no process restart, no replay needed). */
   rewindTo: string | null;
 }
 export const compactingChannels = new Map<string, CompactingEntry>();
@@ -1768,54 +1770,39 @@ export default function (pi: ExtensionAPI) {
       }
     }
 
-    // Post-restart wake (issue #111, P0; hall-monitor#757 leg B): on a
-    // real process start (reason "startup"), the unclean class fires ONE
-    // fire-and-forget back_online liveness event to hall-monitor (the
-    // channel line arrives via the webhook leg, non-agent identity). Fire
-    // and forget: never blocks or fails startup; hall-monitor config
-    // unset = one local log line; two startups racing within 60s post
-    // once.
-    void runRestartWake({
-      reason: event?.reason,
-      stateDir: rewakeStateDir,
-    })
-      .then((r) => {
-        if (r.posted) {
-          console.log(
-            `[wake] posted back_online liveness event (${r.restartClass})`,
-          );
-          return;
-        }
-        if (r.reason === "dedup") return; // a racing start owns the post
-        // #328: "suppressed-planned" falls through here too — the card
-        // is intentionally not sent, so nothing else wakes the agent;
-        // the kick keeps the survived queue alive (same as post-failed).
-        // #180: the wake post never lands — the wake inbound is what
-        // starts the run whose agent_end re-wakes the survived queue.
-        // Kick the oldest entry directly (the bridge is idle at
-        // startup; if a run is live, its agent_end owns the queue and
-        // the pop is left to it — no double delivery).
-        const queued = ctx.isIdle() ? popOldestQueuedInbound() : null;
-        if (queued) {
-          console.log(
-            `[channel] wake post failed: delivering queued inbound directly (${queued.channelId})`,
-          );
-          // #328: mark the directly delivered id seen so an op-window
-          // replay (first poll after a rewound cursor) drops it instead
-          // of double-delivering (the kick bypasses the poller's
-          // seenDrop site).
-          markSeenDirectDelivery(queued.channelId, queued.msg.messageId);
-          handleInbound(pi, queued.msg, ctx, true).catch((e) =>
-            console.error(
-              "[channel] wake-fail direct delivery failed:",
-              sanitizeUnknownValue(e),
-            ),
-          );
-        }
-      })
-      .catch((e) =>
-        console.error("[wake] restart wake failed:", sanitizeUnknownValue(e)),
+    // #395: ONE hall-monitor webhook card + durable link per real restart.
+    // Fire-and-forget; a dead control plane keeps the startup fallback. The
+    // startup history scan launches this after its requeue callbacks finish,
+    // so rows recovered by that scan are included in the durable snapshot.
+    const launchRestartWake = (after?: Promise<unknown>): void => {
+      void launchRestartWakeWithReplay(
+        {
+          reason: event?.reason,
+          stateDir: rewakeStateDir,
+          handoverStoreDir: resolveHandoffSettings(ctx.cwd).storeDir,
+          durableRecord: true,
+        },
+        enabled.map((c) => c.id),
+        {
+          isIdle: () => ctx.isIdle(),
+          popOldest: popOldestQueuedInbound,
+          deliver: (queued) => {
+            // The kick bypasses seenDrop; mark the id so a rewound-cursor
+            // replay cannot deliver it a second time.
+            markSeenDirectDelivery(queued.channelId, queued.msg.messageId);
+            handleInbound(pi, queued.msg, ctx, true).catch((e) =>
+              console.error(
+                "[channel] wake-fail direct delivery failed:",
+                sanitizeUnknownValue(e),
+              ),
+            );
+          },
+        },
+        after,
       );
+    };
+
+    if (event?.reason !== "startup") launchRestartWake();
 
     // #180 (option 1): bounded startup history scan — ONE fetch per
     // channel (messages?before=<cursor>&limit=$PISCORD_REWAKE_LOOKBACK,
@@ -1846,7 +1833,7 @@ export default function (pi: ExtensionAPI) {
           };
         })
         .filter((s) => s.token.length > 0);
-      void scanUndeliveredBgInbounds({
+      const scan = scanUndeliveredBgInbounds({
         stateDir: rewakeStateDir,
         channels: scanChannels,
         fetcher: (token, urlPath) => discordFetch(token, urlPath),
@@ -1882,6 +1869,7 @@ export default function (pi: ExtensionAPI) {
             sanitizeUnknownValue(e),
           ),
         );
+      launchRestartWake(scan);
     }
 
     // #315 guards (P0 + P1): the per-agent rotation-stale / live-size
@@ -2002,13 +1990,7 @@ export default function (pi: ExtensionAPI) {
       clearInterval(typingTimer);
       typingTimer = null;
     }
-    // F2: inbounds delivered between the op's rewind and this shutdown
-    // advanced the persisted cursor — re-rewind BEFORE the disconnects
-    // below (which drop the live state setChannelCursor needs) so the
-    // respawn replays the full op window. Restart-class ops only:
-    // rewindTo is null for compaction.
-    for (const [id, e] of compactingChannels)
-      if (e.rewindTo) setChannelCursor(id, e.rewindTo);
+    // #395: keep the receipt cursor; the durable queue owns inbounds.
     // #84b (follow-up to #84 L2): drain queued inbounds BEFORE the
     // disconnects below — deleteDiscordMessage resolves the channel id
     // via the state set, which disconnectDiscord deletes (the fallback
@@ -2035,6 +2017,8 @@ export default function (pi: ExtensionAPI) {
           `[channel] shutdown drained ${dropped} queued mid-turn inbound(s) from ${ch.id}`,
         );
     }
+    for (const [id, e] of compactingChannels)
+      if (e.rewindTo) recordRewakeReplay(path.join(workspaceRoot, ".tmp"), id);
     // #84 (settle owner): a shutdown while a run is still active (handoff
     // restart mid-run, crash, deploy) never fires agent_end, so the working
     // frame would freeze mid-count. Close it here through the same owner
@@ -2769,6 +2753,17 @@ export default function (pi: ExtensionAPI) {
     // session_before_compact). No size gate — every handoff-qualifying
     // compact rotates the session so /usage turns reset to 0 (issue #85).
     handoffRestartForSize(pi, ctx);
+    // jarate#395: only an in-place compaction posts its own wake card.
+    const managedRestart =
+      isHandoffRestartArmed() && Boolean(process.env.XDG_RUNTIME_DIR);
+    if (!managedRestart && !isFleetRun()) {
+      const ch = lastActiveChannel ?? getDefaultChannel(channels);
+      schedulePostCompactWake({
+        ch,
+        stateDir: path.join(ctx.cwd, ".tmp"),
+        handoverStoreDir: resolveHandoffSettings(ctx.cwd).storeDir,
+      });
+    }
   });
   pi.on("session_compact_failed", compactFailureHandler(pi, settleCompacting));
 
