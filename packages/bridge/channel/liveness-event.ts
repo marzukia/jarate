@@ -46,7 +46,7 @@ export interface LivenessTarget {
 type LivenessHttpFn = (
   url: string,
   init: RequestInit,
-) => Promise<{ ok: boolean; status: number }>;
+) => Promise<{ ok: boolean; status: number; json?: () => Promise<unknown> }>;
 
 let httpImpl: LivenessHttpFn | null = null;
 
@@ -119,7 +119,8 @@ export function resolveLivenessTarget(): LivenessTarget | null {
 }
 
 // One fire-and-forget event POST. NEVER THROWS: a dead hall-monitor is a
-// log line, never a startup failure. Returns true on 2xx.
+// log line, never a startup failure. Returns true on 2xx unless the
+// hall-monitor explicitly reports posted:false in its JSON response.
 export async function sendLivenessEvent(
   event: LivenessEvent,
   detail: string,
@@ -147,10 +148,27 @@ export async function sendLivenessEvent(
           signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
         });
     if (res.ok) {
-      console.log(
-        `[liveness] event ${event} posted (agent=${target.agent || "unresolved"})`,
+      let posted = true;
+      if (res.json) {
+        try {
+          const body = await res.json();
+          if (typeof body === "object" && body !== null && "posted" in body)
+            posted = (body as { posted?: unknown }).posted !== false;
+        } catch {
+          // Legacy endpoints may return a non-JSON 2xx body; HTTP success
+          // remains authoritative when there is no parsed posted field.
+        }
+      }
+      if (posted) {
+        console.log(
+          `[liveness] event ${event} posted (agent=${target.agent || "unresolved"})`,
+        );
+        return true;
+      }
+      console.error(
+        `[liveness] event ${event} post failed (hall-monitor posted:false); log-only — the sweep + live marker remain the independent signal`,
       );
-      return true;
+      return false;
     }
     console.error(
       `[liveness] event ${event} post failed (http ${res.status}); log-only — the sweep + live marker remain the independent signal`,

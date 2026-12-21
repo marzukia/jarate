@@ -144,6 +144,17 @@ export interface AmnesiaEntry {
 
 const EMPTY: RewakeQueueFile = { v: 1, pending: [], delivered: [] };
 
+/** Legacy files predate deliveredCursor. Recover the same monotonic
+ *  commit boundary from their delivered id set when loading them. */
+function latestDeliveredCursor(ids: string[]): string | undefined {
+  let latest: string | undefined;
+  for (const id of ids) {
+    if (!/^\d+$/.test(id)) continue;
+    if (!latest || isOlderSnowflake(latest, id)) latest = id;
+  }
+  return latest;
+}
+
 /** Lookback bound: env override clamped to [1, REWAKE_LOOKBACK_MAX]. */
 export function rewakeLookbackBound(
   env: NodeJS.ProcessEnv = process.env,
@@ -227,13 +238,18 @@ export function loadRewakeQueue(
           sf: meta.sf,
         };
     }
+  const storedCursor =
+    typeof d.deliveredCursor === "string" ? d.deliveredCursor : undefined;
+  const deliveredCursor =
+    latestDeliveredCursor([
+      ...(storedCursor === undefined ? [] : [storedCursor]),
+      ...delivered,
+    ]) ?? storedCursor;
   return {
     v: 1,
     pending,
     delivered,
-    ...(typeof d.deliveredCursor === "string"
-      ? { deliveredCursor: d.deliveredCursor }
-      : {}),
+    ...(deliveredCursor === undefined ? {} : { deliveredCursor }),
     deliveredMeta,
   };
 }

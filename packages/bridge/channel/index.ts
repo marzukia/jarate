@@ -166,7 +166,7 @@ import {
   setCurrentSessionFile,
 } from "./restart-queue";
 import { writeCleanStop } from "./restart-wake";
-import { runRestartWakeWithReplay } from "./restart-wake-runner";
+import { launchRestartWakeWithReplay } from "./restart-wake-runner";
 import { recordRewakeReplay } from "./rewake-replay";
 import {
   armRotationStaleWatch,
@@ -1771,45 +1771,38 @@ export default function (pi: ExtensionAPI) {
     }
 
     // #395: ONE hall-monitor webhook card + durable link per real restart.
-    // Fire-and-forget; a dead control plane keeps the startup fallback.
-    void runRestartWakeWithReplay(
-      {
-        reason: event?.reason,
-        stateDir: rewakeStateDir,
-        handoverStoreDir: resolveHandoffSettings(ctx.cwd).storeDir,
-        durableRecord: true,
-      },
-      enabled.map((c) => c.id),
-    )
-      .then((r) => {
-        if (r.posted) {
-          console.log(
-            `[wake] posted back_online liveness event (${r.restartClass})`,
-          );
-          return;
-        }
-        if (r.reason === "dedup") return; // a racing start owns the post
-        // No wake card: kick the survived queue directly. A live run's
-        // agent_end owns the pop instead, so this cannot double-deliver.
-        const queued = ctx.isIdle() ? popOldestQueuedInbound() : null;
-        if (queued) {
-          console.log(
-            `[channel] wake post failed: delivering queued inbound directly (${queued.channelId})`,
-          );
-          // The kick bypasses seenDrop; mark the id so a rewound-cursor
-          // replay cannot deliver it a second time.
-          markSeenDirectDelivery(queued.channelId, queued.msg.messageId);
-          handleInbound(pi, queued.msg, ctx, true).catch((e) =>
-            console.error(
-              "[channel] wake-fail direct delivery failed:",
-              sanitizeUnknownValue(e),
-            ),
-          );
-        }
-      })
-      .catch((e) =>
-        console.error("[wake] restart wake failed:", sanitizeUnknownValue(e)),
+    // Fire-and-forget; a dead control plane keeps the startup fallback. The
+    // startup history scan launches this after its requeue callbacks finish,
+    // so rows recovered by that scan are included in the durable snapshot.
+    const launchRestartWake = (after?: Promise<unknown>): void => {
+      void launchRestartWakeWithReplay(
+        {
+          reason: event?.reason,
+          stateDir: rewakeStateDir,
+          handoverStoreDir: resolveHandoffSettings(ctx.cwd).storeDir,
+          durableRecord: true,
+        },
+        enabled.map((c) => c.id),
+        {
+          isIdle: () => ctx.isIdle(),
+          popOldest: popOldestQueuedInbound,
+          deliver: (queued) => {
+            // The kick bypasses seenDrop; mark the id so a rewound-cursor
+            // replay cannot deliver it a second time.
+            markSeenDirectDelivery(queued.channelId, queued.msg.messageId);
+            handleInbound(pi, queued.msg, ctx, true).catch((e) =>
+              console.error(
+                "[channel] wake-fail direct delivery failed:",
+                sanitizeUnknownValue(e),
+              ),
+            );
+          },
+        },
+        after,
       );
+    };
+
+    if (event?.reason !== "startup") launchRestartWake();
 
     // #180 (option 1): bounded startup history scan — ONE fetch per
     // channel (messages?before=<cursor>&limit=$PISCORD_REWAKE_LOOKBACK,
@@ -1840,7 +1833,7 @@ export default function (pi: ExtensionAPI) {
           };
         })
         .filter((s) => s.token.length > 0);
-      void scanUndeliveredBgInbounds({
+      const scan = scanUndeliveredBgInbounds({
         stateDir: rewakeStateDir,
         channels: scanChannels,
         fetcher: (token, urlPath) => discordFetch(token, urlPath),
@@ -1876,6 +1869,7 @@ export default function (pi: ExtensionAPI) {
             sanitizeUnknownValue(e),
           ),
         );
+      launchRestartWake(scan);
     }
 
     // #315 guards (P0 + P1): the per-agent rotation-stale / live-size

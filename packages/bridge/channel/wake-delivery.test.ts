@@ -10,7 +10,11 @@ import {
   runPostCompactWake,
   writeCleanStop,
 } from "./restart-wake";
-import { runRestartWakeWithReplay } from "./restart-wake-runner";
+import {
+  launchRestartWakeWithReplay,
+  runRestartWakeWithReplay,
+} from "./restart-wake-runner";
+import { rewakeReplayPath } from "./rewake-replay";
 import type { ChannelMessage } from "./types";
 
 let tmp = "";
@@ -123,6 +127,73 @@ describe("jarate#395 durable wake cards", () => {
     expect(calls[0].body.detail).toContain("[rewake](file:");
     expect(calls[0].body.detail.split("\n")).toHaveLength(1);
     expect(loadRewakeQueue(stateDir, "ch1").pending).toEqual([]);
+  });
+
+  test("a scan-completion launch includes rows recovered before the snapshot", async () => {
+    const stateDir = path.join(tmp, "scan-completion");
+    let finishScan!: () => void;
+    const scan = new Promise<void>((resolve) => {
+      finishScan = resolve;
+    });
+    const calls = fakeLiveness();
+    const waking = launchRestartWakeWithReplay(
+      {
+        reason: "startup",
+        stateDir,
+        runDir: path.join(tmp, "scan-runs"),
+        now: T0,
+        log: () => {},
+      },
+      ["ch1"],
+      { isIdle: () => true, popOldest: () => null, deliver: () => {} },
+      scan,
+    );
+    rewakeAddPending(stateDir, "ch1", {
+      msg: inbound("200", "recovered by history scan"),
+      queuedAt: 200,
+    });
+    finishScan();
+    await waking;
+
+    expect(calls).toHaveLength(1);
+    const record = JSON.parse(
+      fs.readFileSync(rewakeReplayPath(stateDir), "utf8"),
+    );
+    expect(record.entries.map((e: any) => e.msg.messageId)).toEqual(["200"]);
+    expect(loadRewakeQueue(stateDir, "ch1").pending).toEqual([]);
+  });
+
+  test("HTTP 200 posted:false responses leave the pending row for retry", async () => {
+    for (const [index, response] of [
+      { posted: false, dedup: false },
+      { posted: false, dedup: true },
+    ].entries()) {
+      const stateDir = path.join(tmp, `false-post-${index}`);
+      rewakeAddPending(stateDir, "ch1", {
+        msg: inbound("100", "only pending row"),
+        queuedAt: 100,
+      });
+      setLivenessHttp(async () => ({
+        ok: true,
+        status: 200,
+        json: async () => response,
+      }));
+      const result = await runRestartWakeWithReplay(
+        {
+          reason: "startup",
+          stateDir,
+          runDir: path.join(tmp, `false-runs-${index}`),
+          now: T0,
+          log: () => {},
+        },
+        ["ch1"],
+      );
+      expect(result.posted).toBe(false);
+      expect(result.reason).toBe("post-failed");
+      expect(
+        loadRewakeQueue(stateDir, "ch1").pending.map((p) => p.msg.messageId),
+      ).toEqual(["100"]);
+    }
   });
 
   test("a restart without a handover still links a durable record", async () => {

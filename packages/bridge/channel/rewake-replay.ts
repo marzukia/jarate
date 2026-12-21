@@ -57,8 +57,14 @@ function pruneQueue(stateDir: string, channelId: string): void {
     return eligible(file, entry);
   });
   if (kept.length === file.pending.length) return;
+  const keptEntries = new Set(kept);
+  const removed = file.pending.filter((entry) => !keptEntries.has(entry));
   file.pending = kept;
   saveRewakeQueue(stateDir, channelId, file);
+  // The persisted queue and the live agent_end queue are separate copies.
+  // Prune both or stale rows are re-posted individually after a summary.
+  for (const entry of removed)
+    dropQueuedInbound(channelId, entry.msg.messageId);
 }
 
 function readRecord(stateDir: string): RewakeReplayRecord | null {
@@ -144,32 +150,31 @@ export function prepareRewakeReplay(
 ): string | null {
   const ids = new Set(channelIds);
   for (const channelId of channelIds) pruneQueue(stateDir, channelId);
-  let record = readRecord(stateDir);
-  if (!record) {
-    const entries = channelIds.flatMap((channelId) => {
-      const file = loadRewakeQueue(stateDir, channelId);
-      return file.pending
-        .filter((entry) => eligible(file, entry))
-        .map((entry) => ({ ...entry, channelId }));
-    });
-    if (entries.length === 0) return null;
-    record = {
-      v: 1,
-      updatedAt: new Date(now).toISOString(),
-      entries: entries.sort(byAge),
-    };
-  }
-  for (const entry of record.entries) pruneQueue(stateDir, entry.channelId);
-  const entries = record.entries
-    .filter(
-      (entry) =>
-        ids.has(entry.channelId) &&
-        eligible(loadRewakeQueue(stateDir, entry.channelId), entry),
-    )
-    .sort(byAge);
+  const record = readRecord(stateDir);
+  const previous = record?.entries ?? [];
+  for (const entry of previous) pruneQueue(stateDir, entry.channelId);
+
+  // A record from an earlier wake is only a revalidation source. Always
+  // merge the live pending queues so rows committed or recovered after that
+  // record (including startup history-scan rows) get a later snapshot.
+  const retained = previous.filter(
+    (entry) =>
+      ids.has(entry.channelId) &&
+      eligible(loadRewakeQueue(stateDir, entry.channelId), entry),
+  );
+  const additions = channelIds.flatMap((channelId) => {
+    const file = loadRewakeQueue(stateDir, channelId);
+    return file.pending
+      .filter((entry) => eligible(file, entry))
+      .map((entry) => ({ ...entry, channelId }));
+  });
+  const byId = new Map<string, RewakeReplayEntry>();
+  for (const entry of [...retained, ...additions])
+    byId.set(`${entry.channelId}\0${entry.msg.messageId}`, entry);
+  const entries = [...byId.values()].sort(byAge);
   if (entries.length === 0) return null;
   const written = writeRecord(stateDir, {
-    ...record,
+    v: 1,
     updatedAt: new Date(now).toISOString(),
     entries,
   });

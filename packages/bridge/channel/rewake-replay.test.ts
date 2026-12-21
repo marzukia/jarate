@@ -2,10 +2,12 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { midTurnQueues } from "./queue";
 import {
   loadRewakeQueue,
   rewakeAddPending,
   rewakeCommitDelivered,
+  saveRewakeQueue,
   scanUndeliveredBgInbounds,
 } from "./restart-queue";
 import {
@@ -27,9 +29,11 @@ const CONFIG: ChannelConfig = {
 
 let dir = "";
 beforeEach(() => {
+  midTurnQueues.clear();
   dir = fs.mkdtempSync(path.join(os.tmpdir(), "rewake-395-"));
 });
 afterEach(() => {
+  midTurnQueues.clear();
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
@@ -126,5 +130,60 @@ describe("jarate#395 rewake replay scope", () => {
     rewakeCommitDelivered(dir, "ch1", "300");
     rewakeCommitDelivered(dir, "ch1", "200");
     expect(loadRewakeQueue(dir, "ch1").deliveredCursor).toBe("300");
+  });
+
+  test("a later wake merges rows added after an earlier committed record", () => {
+    pending("100", "first wake row", 100);
+    recordRewakeReplay(dir, "ch1", 1_000);
+    commitRewakeReplay(dir, 2_000);
+    pending("200", "second wake row", 200);
+
+    const prepared = prepareRewakeReplay(dir, ["ch1"], 3_000);
+    expect(prepared).toBe(rewakeReplayPath(dir));
+    const record = JSON.parse(fs.readFileSync(prepared!, "utf8"));
+    expect(record.entries.map((e: any) => e.msg.messageId)).toEqual(["200"]);
+    expect(record.deliveredAt).toBeUndefined();
+    expect(
+      loadRewakeQueue(dir, "ch1").pending.map((p) => p.msg.messageId),
+    ).toEqual(["200"]);
+  });
+
+  test("summary pruning drains both persisted and in-memory queues", () => {
+    rewakeCommitDelivered(dir, "ch1", "250");
+    const ids = ["100", "200", "300", "400"];
+    for (const id of ids) pending(id, `row ${id}`, Number(id));
+    midTurnQueues.set(
+      "ch1",
+      ids.map((id) => ({ msg: msg(id, `row ${id}`), queuedAt: Number(id) })),
+    );
+
+    const path = recordRewakeReplay(dir, "ch1", 1_000);
+    expect(path).not.toBeNull();
+    expect(
+      midTurnQueues.get("ch1")?.map((entry) => entry.msg.messageId),
+    ).toEqual(["300", "400"]);
+    commitRewakeReplay(dir, 2_000);
+
+    expect(loadRewakeQueue(dir, "ch1").pending).toEqual([]);
+    expect(midTurnQueues.get("ch1")).toBeUndefined();
+  });
+
+  test("legacy delivered ids initialize the replay cursor", () => {
+    saveRewakeQueue(dir, "ch1", {
+      v: 1,
+      pending: [
+        { msg: msg("100", "stale legacy row"), queuedAt: 100 },
+        { msg: msg("300", "new legacy row"), queuedAt: 300 },
+      ],
+      delivered: ["250"],
+    });
+
+    const path = recordRewakeReplay(dir, "ch1", 1_000);
+    expect(path).not.toBeNull();
+    const record = JSON.parse(fs.readFileSync(path!, "utf8"));
+    expect(record.entries.map((e: any) => e.msg.messageId)).toEqual(["300"]);
+    expect(
+      loadRewakeQueue(dir, "ch1").pending.map((p) => p.msg.messageId),
+    ).toEqual(["300"]);
   });
 });
