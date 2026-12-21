@@ -73,7 +73,6 @@ import {
   sendDiscordMessage,
   sendDiscordMessageWithFiles,
   sendDiscordTyping,
-  setChannelCursor,
   setDiscordInteractionHandler,
   setDiscordPresenceActivity,
   startSlashReput,
@@ -166,7 +165,9 @@ import {
   scanUndeliveredBgInbounds,
   setCurrentSessionFile,
 } from "./restart-queue";
-import { runRestartWake, writeCleanStop } from "./restart-wake";
+import { writeCleanStop } from "./restart-wake";
+import { runRestartWakeWithReplay } from "./restart-wake-runner";
+import { recordRewakeReplay } from "./rewake-replay";
 import {
   armRotationStaleWatch,
   clearRotationStaleWatch,
@@ -535,10 +536,10 @@ export interface CompactingEntry {
   timer: ReturnType<typeof setTimeout> | null;
   /** Which op owns the window (status display + tick text). */
   label: OpLabel;
-  /** Discord cursor captured at window open; restart-class ops rewind to
-   *  it before shutdown so inbounds delivered during the op replay after
-   *  the respawn instead of dying with the process. Null for compaction
-   *  (no process restart, no replay needed). */
+  /** Discord cursor captured at window open. Restart-class ops retain it
+   *  as the replay marker; #395 keeps the receipt cursor and uses the
+   *  durable pending queue instead of rewinding into the full op window.
+   *  Null for compaction (no process restart, no replay needed). */
   rewindTo: string | null;
 }
 export const compactingChannels = new Map<string, CompactingEntry>();
@@ -1771,12 +1772,15 @@ export default function (pi: ExtensionAPI) {
 
     // #395: ONE hall-monitor webhook card + durable link per real restart.
     // Fire-and-forget; a dead control plane keeps the startup fallback.
-    void runRestartWake({
-      reason: event?.reason,
-      stateDir: rewakeStateDir,
-      handoverStoreDir: resolveHandoffSettings(ctx.cwd).storeDir,
-      durableRecord: true,
-    })
+    void runRestartWakeWithReplay(
+      {
+        reason: event?.reason,
+        stateDir: rewakeStateDir,
+        handoverStoreDir: resolveHandoffSettings(ctx.cwd).storeDir,
+        durableRecord: true,
+      },
+      enabled.map((c) => c.id),
+    )
       .then((r) => {
         if (r.posted) {
           console.log(
@@ -1992,13 +1996,7 @@ export default function (pi: ExtensionAPI) {
       clearInterval(typingTimer);
       typingTimer = null;
     }
-    // F2: inbounds delivered between the op's rewind and this shutdown
-    // advanced the persisted cursor — re-rewind BEFORE the disconnects
-    // below (which drop the live state setChannelCursor needs) so the
-    // respawn replays the full op window. Restart-class ops only:
-    // rewindTo is null for compaction.
-    for (const [id, e] of compactingChannels)
-      if (e.rewindTo) setChannelCursor(id, e.rewindTo);
+    // #395: keep the receipt cursor; the durable queue owns inbounds.
     // #84b (follow-up to #84 L2): drain queued inbounds BEFORE the
     // disconnects below — deleteDiscordMessage resolves the channel id
     // via the state set, which disconnectDiscord deletes (the fallback
@@ -2025,6 +2023,8 @@ export default function (pi: ExtensionAPI) {
           `[channel] shutdown drained ${dropped} queued mid-turn inbound(s) from ${ch.id}`,
         );
     }
+    for (const [id, e] of compactingChannels)
+      if (e.rewindTo) recordRewakeReplay(path.join(workspaceRoot, ".tmp"), id);
     // #84 (settle owner): a shutdown while a run is still active (handoff
     // restart mid-run, crash, deploy) never fires agent_end, so the working
     // frame would freeze mid-count. Close it here through the same owner
@@ -2759,8 +2759,7 @@ export default function (pi: ExtensionAPI) {
     // session_before_compact). No size gate — every handoff-qualifying
     // compact rotates the session so /usage turns reset to 0 (issue #85).
     handoffRestartForSize(pi, ctx);
-    // jarate#395: an in-place compaction has no respawn to own the wake.
-    // A managed handoff restart skips this card; its respawn posts one.
+    // jarate#395: only an in-place compaction posts its own wake card.
     const managedRestart =
       isHandoffRestartArmed() && Boolean(process.env.XDG_RUNTIME_DIR);
     if (!managedRestart && !isFleetRun()) {

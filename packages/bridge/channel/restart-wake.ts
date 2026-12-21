@@ -557,10 +557,13 @@ export interface RestartWakeDeps {
   log?: (line: string) => void;
   /** Explicit durable replay/record target (jarate#395). */
   durablePath?: string;
+  durableLabel?: string;
   /** Handover store used when no replay record exists. */
   handoverStoreDir?: string;
   /** Write a small durable record when neither replay nor handover exists. */
   durableRecord?: boolean;
+  /** Commit a summarized replay only after the webhook post succeeds. */
+  onPosted?: (result: RestartWakeResult) => void;
 }
 
 export interface RestartWakeResult {
@@ -648,7 +651,7 @@ export async function runRestartWake(
     runs,
     now,
     durablePath: durableTarget(deps, "back_online", restartClass, now),
-    durableLabel: "handover",
+    durableLabel: deps.durableLabel ?? "handover",
   });
   log(
     `[wake] restart class=${restartClass} inflight=${runs.filter((r) => r.state === "running").length}`,
@@ -661,12 +664,18 @@ export async function runRestartWake(
     markWakePosted(deps.stateDir, now, restartClass);
     wakeAuditOutcome(audit, "posted");
     log(`[wake] posted: class=${restartClass}`);
-    return {
+    const result: RestartWakeResult = {
       posted: true,
       reason: "posted",
       message: payload.content,
       restartClass,
     };
+    try {
+      deps.onPosted?.(result);
+    } catch (e) {
+      log(`[wake] replay commit failed: ${String(e)}`);
+    }
+    return result;
   }
   wakeAuditOutcome(audit, "post-failed");
   log(

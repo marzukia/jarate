@@ -7,9 +7,9 @@
  * serializeTranscript output - the kept tail in full + the older span),
  * VERBATIM: a word-bounded slice of the original text (the slice keeps
  * the original line structure inside the window; no reflow, no
- * rewording, no LLM call). Placed at the TOP of the doc (the
- * current-state-first invariant): after the header, before the first
- * "## " section - ahead of "## Transcript (current state first)".
+ * rewording, no LLM call). Placed immediately before the transcript
+ * section (jarate#395 keeps recent operator instructions ahead of both
+ * transcript sections).
  *
  * Config (defaults -> settings.json -> env, the house pattern):
  *   handoff.tailWords in ~/.pi/agent/settings.json, then
@@ -80,16 +80,22 @@ export function transcriptTail(raw: string, words: number): string {
   return raw.slice(starts[starts.length - words]!);
 }
 
-/** Insert the verbatim tail section at the TOP of the doc (the
- *  current-state-first invariant): between the header and the first
- *  "## " section. No-op when the tail is empty (the section is not
- *  rendered for an empty transcript). */
+/** Insert the verbatim tail section immediately before the transcript.
+ *  Legacy docs without a transcript keep the old first-section anchor.
+ *  No-op when the tail is empty (the section is not rendered for an empty
+ *  transcript). */
 export function insertTailSection(doc: string, tail: string): string {
   const t = tail.trim();
   if (!t) return doc;
   const section = `## Transcript tail (verbatim)\n${t}`;
-  const i = doc.search(/^## /m);
-  const at = i === -1 ? doc.length : i;
+  const transcriptAt = doc.search(/^## Transcript(?:\s|$)/m);
+  const firstSection = doc.search(/^## /m);
+  const at =
+    transcriptAt >= 0
+      ? transcriptAt
+      : firstSection === -1
+        ? doc.length
+        : firstSection;
   const head = doc.slice(0, at).trimEnd();
   const rest = doc.slice(at);
   return `${head}\n\n${section}\n\n${rest}`;

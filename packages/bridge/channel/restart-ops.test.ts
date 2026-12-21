@@ -711,9 +711,9 @@ describe("restart-class ops (/reset /restart): block + tick + cursor replay", ()
     expect(fs.readdirSync(sessDir).some((f) => f.includes(".reset-"))).toBe(
       true,
     );
-    // cursor rewound to the pre-op position, persisted for the respawn
-    expect(getChannelCursor("ch1")).toBe("1000");
-    expect(loadPersistedCursors(path.join(tmp, ".tmp")).ch1).toBe("1000");
+    // #395: the receipt cursor stays put; the durable queue owns replay.
+    expect(getChannelCursor("ch1")).toBe("1200");
+    expect(loadPersistedCursors(path.join(tmp, ".tmp")).ch1).toBe("1200");
   });
 
   test("idle /restart: same block + tick, but the session file is KEPT (resumed)", async () => {
@@ -868,11 +868,11 @@ describe("restart-class ops (/reset /restart): block + tick + cursor replay", ()
     // marker consumed
     expect(fs.existsSync(path.join(tmp, ".tmp", "op-marker.json"))).toBe(false);
 
-    // the new process replays the op window: first poll ranges after the
-    // pre-op cursor (1000), not after the advanced 1200
+    // no full op-window cursor replay: the first poll starts after the
+    // last received id (1200)
     await pollDiscord("ch1");
     const pollUrl = fetchCalls.find((c) => c.url.includes("after="))?.url;
-    expect(pollUrl).toContain("after=1000");
+    expect(pollUrl).toContain("after=1200");
   });
 
   test("respawn settle without a msgId posts a bare final line", async () => {
@@ -1135,9 +1135,9 @@ describe("restart-class ops (/reset /restart): block + tick + cursor replay", ()
     expect(getChannelCursor("ch1")).toBe("1200");
 
     await handlers.session_shutdown?.();
-    // re-rewound (in-memory + persisted) — the respawn replays 1000..1200
-    expect(getChannelCursor("ch1")).toBe("1000");
-    expect(loadPersistedCursors(path.join(tmp, ".tmp")).ch1).toBe("1000");
+    // #395: no rewind; the pending queue is the replay source
+    expect(getChannelCursor("ch1")).toBe("1200");
+    expect(loadPersistedCursors(path.join(tmp, ".tmp")).ch1).toBe("1200");
   });
 
   test("#84b: session_shutdown drains queued inbounds (acks deleted); held channel keeps its buffer", async () => {

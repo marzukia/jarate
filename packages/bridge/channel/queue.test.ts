@@ -1423,13 +1423,14 @@ describe("restart-queue survival (#180): incident-shape e2e", () => {
       expect(queuedAcks.get("2000")?.pos).toBe(1);
       expect(queuedAcks.has("3000")).toBe(false);
 
-      // the wake run ends -> the liveness event landed (leg B: no card)
+      // #395: the webhook card is the summary delivery. Its commit prunes
+      // both survived rows instead of re-posting them at agent_end.
       await waitFor(() => livenessPosted === 1);
       await p2.handlers.agent_end?.({ type: "agent_end", messages: [] }, ctx2);
       const delivered = customSends(p2.sent).filter((s) =>
         String(s.m.details?.body ?? "").includes("fix the thing"),
       );
-      expect(delivered).toHaveLength(1);
+      expect(delivered).toHaveLength(0);
       // the kept [queued] line is deleted EXACTLY ONCE: the crash left
       // it live (no shutdown fast path), the restored id is consumed —
       // no orphan, no double delete
@@ -1439,11 +1440,11 @@ describe("restart-queue survival (#180): incident-shape e2e", () => {
         ),
       ).toHaveLength(1);
       expect(queuedAcks.get("2000")).toBeUndefined();
-      // the machine-wake entry is still queued (no line to delete) and the
-      // delivered set now holds the committed id
+      // both summary rows are committed; neither is left for a later rewake
       const f2 = loadRewakeQueue(rewakeDir(), "ch1");
-      expect(f2.pending.map((p) => p.msg.messageId)).toEqual(["3000"]);
+      expect(f2.pending).toEqual([]);
       expect(f2.delivered).toContain("2000");
+      expect(f2.delivered).toContain("3000");
     } finally {
       setLivenessHttp(null);
       for (const [k, v] of savedLivenessEnv) {

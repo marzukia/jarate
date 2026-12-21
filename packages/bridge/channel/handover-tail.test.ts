@@ -76,8 +76,8 @@ describe("#396 tail: the verbatim word-bounded slice", () => {
   });
 });
 
-describe("#396 tail: the top-of-doc insertion (current-state-first)", () => {
-  test("the section sits after the header, before the first '## ' section", () => {
+describe("#396 tail: insertion before the transcript", () => {
+  test("the section sits after prior context and before the transcript", () => {
     const doc =
       "# Handoff 20261214-1200 (pi-bg/396)\n\nupdated: 2026-12-14T12:00:00Z\n\n## Handoff context (state)\n- none\n\n## Transcript (current state first)\n> user: hi\n";
     const out = insertTailSection(doc, "the tail words");
@@ -86,7 +86,7 @@ describe("#396 tail: the top-of-doc insertion (current-state-first)", () => {
     const ctxI = out.indexOf("## Handoff context (state)");
     const trI = out.indexOf("## Transcript (current state first)");
     expect(tailI).toBeGreaterThan(headerEnd);
-    expect(tailI).toBeLessThan(ctxI);
+    expect(tailI).toBeGreaterThan(ctxI);
     expect(tailI).toBeLessThan(trI);
     expect(out).toContain("the tail words");
   });
@@ -215,13 +215,13 @@ describe("#396 tail: the buildHandover integration", () => {
     // the tail is the last 4 words of the transcript, verbatim:
     // "second message" is the last utterance (the tail covers it).
     expect(doc).toContain("second message");
-    // the top-of-doc invariant: the tail section precedes every other
-    // "## " section.
+    // #395: operator context precedes the tail; the tail precedes the
+    // full transcript.
     const tailI = doc.indexOf("## Transcript tail (verbatim)");
     const stI = doc.indexOf("## State");
     const trI = doc.indexOf("## Transcript (current state first)");
     expect(tailI).toBeGreaterThanOrEqual(0);
-    expect(tailI).toBeLessThan(stI);
+    expect(tailI).toBeGreaterThan(stI);
     expect(tailI).toBeLessThan(trI);
   });
 });

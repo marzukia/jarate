@@ -109,6 +109,8 @@ interface RewakeQueueFile {
   /** Message ids committed to pi (sendToPi), newest last, capped.
    *  The dedupe set for the startup history scan. */
   delivered: string[];
+  /** Last Discord id committed to pi. Rewake replay never goes behind it. */
+  deliveredCursor?: string;
   /** #306 amnesia: per-delivered-id commit metadata (the full prompt
    *  sent to pi + the inbound's ChannelMessage + commit time + the
    *  session file path at commit). Additive, v:1 unchanged — absent on
@@ -225,7 +227,15 @@ export function loadRewakeQueue(
           sf: meta.sf,
         };
     }
-  return { v: 1, pending, delivered, deliveredMeta };
+  return {
+    v: 1,
+    pending,
+    delivered,
+    ...(typeof d.deliveredCursor === "string"
+      ? { deliveredCursor: d.deliveredCursor }
+      : {}),
+    deliveredMeta,
+  };
 }
 
 /** Atomic write (shared atomicWriteJson: tmp+rename, the one tmp naming
@@ -375,6 +385,16 @@ export function rewakeCommitDelivered(
   // meta is dropped too, so the map cannot grow unbounded. A re-commit
   // of an already-delivered id refreshes its meta (a newer commit is the
   // one that can be amnesiac).
+  // #395: the commit cursor is monotonic and independent of the id cap.
+  // A rewound cursor can therefore never replay an already-committed
+  // inbound, even when that id has aged out of the delivered set.
+  if (
+    /^\d+$/.test(messageId) &&
+    (!file.deliveredCursor || isOlderSnowflake(file.deliveredCursor, messageId))
+  ) {
+    file.deliveredCursor = messageId;
+    changed = true;
+  }
   if (meta) {
     if (!file.deliveredMeta) file.deliveredMeta = {};
     file.deliveredMeta[messageId] = meta;
@@ -651,6 +671,7 @@ export async function scanUndeliveredBgInbounds(
     const file = loadRewakeQueue(opts.stateDir, ch.config.id);
     const pending = new Set(file.pending.map((p) => p.msg.messageId));
     const delivered = new Set(file.delivered);
+    const deliveredCursor = file.deliveredCursor;
     // #1083 fix A: the #306 seen state (an independent store from the
     // rewake file — the file can be lost/corrupt/cap-evicted while
     // channel-state.json is healthy). One load per channel per boot.
@@ -665,6 +686,11 @@ export async function scanUndeliveredBgInbounds(
       if (!isBgWebhook(raw)) continue; // human/peer: not a machine wake
       if (id === ch.cursor) continue; // the cursor message is accounted
       if (delivered.has(id) || pending.has(id)) continue; // already done
+      if (
+        deliveredCursor &&
+        (id === deliveredCursor || isOlderSnowflake(id, deliveredCursor))
+      )
+        continue; // #395: not newer than the last delivered commit
       // #1083 fix A: the #306 seen sets (an independent store — the
       // rewake file can be lost/corrupt/cap-evicted while the seen
       // section is healthy). seenWake additionally dedupes a

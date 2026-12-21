@@ -2042,7 +2042,7 @@ describe("buildHandover", () => {
     const iState = doc.indexOf("## State");
     const iTodos = doc.indexOf("- todos:");
     const iFocus = doc.indexOf("- Operator focus:");
-    const iNext = doc.indexOf("## Last user asks");
+    const iNext = doc.indexOf("## References");
     expect(iFocus).toBeGreaterThan(iState);
     expect(iFocus).toBeGreaterThan(iTodos);
     expect(iFocus).toBeLessThan(iNext);
@@ -2351,7 +2351,7 @@ describe("session_before_compact wiring", () => {
     // the line sits inside the State section (before the next section)
     const iState = out.compaction.summary.indexOf("## State");
     const iFocus = out.compaction.summary.indexOf("- Operator focus:");
-    const iNext = out.compaction.summary.indexOf("## Last user asks");
+    const iNext = out.compaction.summary.indexOf("## References");
     expect(iFocus).toBeGreaterThan(iState);
     expect(iFocus).toBeLessThan(iNext);
   });

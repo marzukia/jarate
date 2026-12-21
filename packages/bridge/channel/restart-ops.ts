@@ -23,7 +23,6 @@ import {
   editDiscordMessage,
   getChannelCursor,
   sendDiscordMessage,
-  setChannelCursor,
 } from "./discord";
 import {
   buildSeedKickoff,
@@ -86,11 +85,11 @@ export function safeSessionFile(ctx: ExtensionContext): string | null {
 //   2. placeholder posted + live-ticked (shared op-tick helper)
 //   3. op marker written to .tmp/op-marker.json — the RESPAWNED process
 //      settles the placeholder with finalText at its session_start
-//   4. Discord cursor rewound to the pre-op value before shutdown —
+//   4. Durable pending queue snapshot before shutdown (#395) —
 //      inbounds delivered during the op replay after the restart
 //      (persisted cursor + immediate first poll; nothing is lost)
 //   5. bounded shutdown: wait for the aborted run to settle (2s cap), let
-//      the placeholder land (1.5s cap), rewind, op-specific file work,
+//      the placeholder land (1.5s cap), queue snapshot, op-specific file work,
 //      ask systemd to restart the unit early (skips the 5s RestartSec),
 //      then ctx.shutdown()
 const OP_SHUTDOWN_DELAY_MS = 300;
@@ -213,7 +212,7 @@ export function consumeOpMarker(pi: ExtensionAPI, ctx: ExtensionContext): void {
   const ch = getChannel(loadChannelConfig(ctx.cwd), m.channelId);
   if (ch?.type !== "discord") return;
   console.log(
-    `[op] ${m.op} settled: channel ${ch.id} back in service (cursor rewound, inbounds replay)`,
+    `[op] ${m.op} settled: channel ${ch.id} back in service (durable rewake)`,
   );
   if (m.msgId)
     editDiscordMessage(ch, m.msgId, machine(m.finalText)).catch(() =>
@@ -404,13 +403,6 @@ export function beginRestartOp(
     .catch(() => null);
 }
 
-/** Rewind the Discord cursor to the pre-op value (persisted) so the
- *  respawn's immediate first poll replays op-window inbounds. */
-function rewindOpCursor(ch: ChannelConfig): void {
-  const entry = compactingChannels.get(ch.id);
-  if (entry?.rewindTo) setChannelCursor(ch.id, entry.rewindTo);
-}
-
 /** #28 (partial): a restart that never lands (no systemd, unit dead,
  *  hook eaten) leaves the op window open forever. Arm a ~15s watchdog
  *  after the restart request: a successful respawn kills this process
@@ -521,7 +513,6 @@ export function scheduleOpShutdown(
       try {
         await Promise.race([placeholderP, sleep(1500)]);
       } catch {}
-      rewindOpCursor(ch);
       try {
         preShutdown?.();
       } catch (e) {
@@ -659,7 +650,7 @@ export function archiveStaleSessions(liveFile: string): void {
 // fresh seeded session (the file-size cap is gone). The fresh-window
 // guard (isHandoffFreshWindow, 5 min) keeps the seeded session from
 // immediately re-handoffing and restarting again. Reuses the SAME
-// /reset restart chain (op window + marker + cursor rewind + bounded
+// /reset restart chain (op window + marker + durable rewake + bounded
 // shutdown + systemd restart + watchdog). Deferred one macrotask:
 // on the MANUAL compact path pi's ctx.compact wrapper calls its
 // onComplete belt (clearCompacting) AFTER the session_compact emit —

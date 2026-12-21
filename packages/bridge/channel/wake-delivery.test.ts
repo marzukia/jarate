@@ -4,7 +4,14 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { setLivenessHttp } from "./liveness-event";
-import { buildWakePayload, runPostCompactWake } from "./restart-wake";
+import { loadRewakeQueue, rewakeAddPending } from "./restart-queue";
+import {
+  buildWakePayload,
+  runPostCompactWake,
+  writeCleanStop,
+} from "./restart-wake";
+import { runRestartWakeWithReplay } from "./restart-wake-runner";
+import type { ChannelMessage } from "./types";
 
 let tmp = "";
 const T0 = Date.parse("2026-12-21T10:53:00Z");
@@ -25,6 +32,20 @@ afterEach(() => {
   delete process.env.JARATE_INBOX_KEY_FILE;
   fs.rmSync(tmp, { recursive: true, force: true });
 });
+
+function inbound(id: string, body: string): ChannelMessage {
+  return {
+    channelId: "ch1",
+    channelName: "Polly",
+    channelType: "discord",
+    messageId: id,
+    from: "operator",
+    body,
+    timestamp: new Date().toISOString(),
+    attachments: [],
+    isRoom: false,
+  };
+}
 
 function fakeLiveness() {
   const calls: Array<{ url: string; body: any }> = [];
@@ -73,6 +94,35 @@ describe("jarate#395 durable wake cards", () => {
       `restart-wake · planned · [handover](file://${doc})`,
     );
     expect(calls[0].body.detail.split("\n")).toHaveLength(1);
+  });
+
+  test("a restart summarizes N pending rows into one linked webhook", async () => {
+    const stateDir = path.join(tmp, ".tmp");
+    rewakeAddPending(stateDir, "ch1", {
+      msg: inbound("100", "old operator row"),
+      queuedAt: 100,
+    });
+    rewakeAddPending(stateDir, "ch1", {
+      msg: inbound("200", "new operator row"),
+      queuedAt: 200,
+    });
+    writeCleanStop(stateDir, new Date(T0 - 1_000));
+    const calls = fakeLiveness();
+    const result = await runRestartWakeWithReplay(
+      {
+        reason: "startup",
+        stateDir,
+        runDir: path.join(tmp, "runs"),
+        now: T0,
+        log: () => {},
+      },
+      ["ch1"],
+    );
+    expect(result.posted).toBe(true);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].body.detail).toContain("[rewake](file:");
+    expect(calls[0].body.detail.split("\n")).toHaveLength(1);
+    expect(loadRewakeQueue(stateDir, "ch1").pending).toEqual([]);
   });
 
   test("a restart without a handover still links a durable record", async () => {
