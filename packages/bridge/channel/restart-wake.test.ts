@@ -859,36 +859,34 @@ describe("runRestartWake #328 (one post per restart; leg B: event + startup mess
       ...over,
     } as Parameters<typeof runRestartWake>[0]);
 
-  test("planned: the event is NOT sent (zero event calls), reason is suppressed-planned, the startup message is NOT suppressed", async () => {
+  test("planned: ONE webhook event is sent and the startup message is suppressed", async () => {
     writeCleanStop(stateDir(), new Date(T0 - 60_000));
     const fl = fakeLiveness([200]);
     fl.arm();
     const r = await run({});
     fl.disarm();
     expect(r).toEqual({
-      posted: false,
-      reason: "suppressed-planned",
+      posted: true,
+      reason: "posted",
+      message: "*restart-wake · planned*",
       restartClass: "planned",
     });
-    expect(fl.calls).toHaveLength(0); // no card -> no hall-monitor page
-    expect(log.join("\n")).toContain(
-      "[wake] suppressed-planned: startup message is the post",
-    );
-    // the startup message is the one post: the flag stays unset
-    expect(isStartupMessageSuppressedForThisStart()).toBe(false);
+    expect(fl.calls).toHaveLength(1);
+    expect(log.join("\n")).toContain("[wake] posted: class=planned");
+    expect(isStartupMessageSuppressedForThisStart()).toBe(true);
   });
 
-  test("planned consumes the marker but takes no claim: the next unclean start still sends its event", async () => {
+  test("planned consumes the marker and claims; the next unclean class still sends", async () => {
     writeCleanStop(stateDir(), new Date(T0 - 60_000));
     const fl = fakeLiveness([200, 200]);
     fl.arm();
     const a = await run({});
-    expect(a.reason).toBe("suppressed-planned");
+    expect(a.reason).toBe("posted");
     expect(fs.existsSync(cleanStopPath(stateDir()))).toBe(false); // consumed
     const b = await run({ now: T0 + 30_000 });
     fl.disarm();
     expect(b).toMatchObject({ posted: true, reason: "posted" });
-    expect(fl.calls).toHaveLength(1); // only the unclean event was ever sent
+    expect(fl.calls).toHaveLength(2); // one event per restart class
   });
 
   test("unclean: the event is the post and the startup message is suppressed (flag set)", async () => {
@@ -918,7 +916,7 @@ describe("runRestartWake #328 (one post per restart; leg B: event + startup mess
     expect(fl.calls).toHaveLength(1); // the second start adds no post
   });
 
-  test("G2: a window mixing posted + suppressed-planned + dedup stays closed (no flag)", async () => {
+  test("G2: a window mixing posted + planned + dedup stays closed (no flag)", async () => {
     const s = wakeAuditInit();
     const ws = Math.floor(T0 / WAKE_AUDIT_WINDOW_MS) * WAKE_AUDIT_WINDOW_MS;
     const logLines: string[] = [];
@@ -937,15 +935,16 @@ describe("runRestartWake #328 (one post per restart; leg B: event + startup mess
       now: ws + 10_000,
     });
     expect(r1.reason).toBe("posted");
-    // start 2: planned -> suppressed-planned (the marker is fresh)
+    // start 2: planned -> posted (a different class takes over the claim)
     writeCleanStop(stateDir(), new Date(ws + 20_000 - 60_000));
     const r2 = await runRestartWake({
       ...base,
       reason: "startup",
       now: ws + 20_000,
     });
-    expect(r2.reason).toBe("suppressed-planned");
-    // start 3: unclean, 15s after start 1's posted claim -> dedup
+    expect(r2.reason).toBe("posted");
+    // start 3: planned again inside the same class's 5m window -> dedup
+    writeCleanStop(stateDir(), new Date(ws + 25_000 - 60_000));
     const r3 = await runRestartWake({
       ...base,
       reason: "startup",
@@ -953,6 +952,7 @@ describe("runRestartWake #328 (one post per restart; leg B: event + startup mess
     });
     fl.disarm();
     expect(r3.reason).toBe("dedup");
+    expect(fl.calls).toHaveLength(2);
     expect(wakeAuditEvaluate(s)).toBeNull();
     expect(logLines.join("\n")).not.toContain("[wake] audit flag:");
   });

@@ -71,6 +71,11 @@ import * as path from "node:path";
 import { egressText } from "./discord";
 import { resolveLivenessTarget, sendLivenessEvent } from "./liveness-event";
 import { suppressStartupMessageForThisStart } from "./startup-suppress";
+import {
+  durableFileLink,
+  latestHandoverPath,
+  writeDurableWakeRecord,
+} from "./wake-delivery";
 
 // ─── constants ───────────────────────────────────────────────────────────
 
@@ -205,6 +210,9 @@ export interface WakeMessageOpts {
   clean: boolean;
   runs: RunRecord[];
   now?: number;
+  /** Durable handover/replay/record behind the card's single link. */
+  durablePath?: string;
+  durableLabel?: string;
 }
 
 /** Build the wake post payload (Andryo 2026-10-31: ONE short italic
@@ -217,9 +225,19 @@ export interface WakeMessageOpts {
  *  in flight at the restart (N = count of state=running records; the
  *  old multiline ticket field is gone - job rows are `run profile
  *  elapsed` in /jobs). */
+function wakeLink(
+  target: string | undefined,
+  label: string | undefined,
+): string {
+  if (!target) return "";
+  return ` · [${label ?? "record"}](${durableFileLink(target)})`;
+}
+
 export function buildWakePayload({
   clean,
   runs,
+  durablePath,
+  durableLabel,
 }: WakeMessageOpts): WakePayload {
   const klass = clean ? "planned" : "unplanned";
   const count = runs.filter((r) => r.state === "running").length;
@@ -227,7 +245,8 @@ export function buildWakePayload({
     count > 0
       ? `restart-wake \u00b7 ${klass} \u00b7 in-flight ${count}`
       : `restart-wake \u00b7 ${klass}`;
-  return { content: `*${line}*` };
+  const link = wakeLink(durablePath, durableLabel);
+  return { content: `*${line}${link}*` };
 }
 
 // ─── clean-stop marker ───────────────────────────────────────────────────
@@ -536,6 +555,12 @@ export interface RestartWakeDeps {
   auditState?: WakeAuditState;
   /** Log sink (default: console.log). */
   log?: (line: string) => void;
+  /** Explicit durable replay/record target (jarate#395). */
+  durablePath?: string;
+  /** Handover store used when no replay record exists. */
+  handoverStoreDir?: string;
+  /** Write a small durable record when neither replay nor handover exists. */
+  durableRecord?: boolean;
 }
 
 export interface RestartWakeResult {
@@ -551,22 +576,44 @@ export interface RestartWakeResult {
   restartClass?: RestartClass;
 }
 
+type WakeDeps = Omit<RestartWakeDeps, "reason">;
+
+function durableTarget(
+  deps: WakeDeps,
+  event: "post_compact" | "back_online",
+  restartClass: RestartClass,
+  now: number,
+): string | undefined {
+  const explicit = deps.durablePath;
+  if (explicit) return explicit;
+  const handover = deps.handoverStoreDir
+    ? latestHandoverPath(deps.handoverStoreDir)
+    : null;
+  if (handover) return handover;
+  if (!deps.durableRecord) return undefined;
+  return (
+    writeDurableWakeRecord(deps.stateDir, {
+      event,
+      restartClass,
+      at: new Date(now).toISOString(),
+    }) ?? undefined
+  );
+}
+
+function plainDetail(content: string): string {
+  return egressText(content.replace(/^\*/, "").replace(/\*$/, ""));
+}
+
 /** One full wake cycle. The caller must fire and forget:
  *  `void runRestartWake(deps).catch(...)` — it must never block startup.
- *  #322 G1: EVERY terminal reason logs exactly one line — a process
- *  start (reason=startup) always ends in one of posted | post-failed |
- *  dedup suppressed | no-channel | suppressed-planned | not-startup,
- *  each greppable. #328: the planned class ends in suppressed-planned
- *  (the startup message is the one post; no card is sent), and the
- *  unclean class sets the startup-suppress flag before the claim (the
- *  card is the one post; the startup message is skipped). */
+ *  Both restart classes use ONE hall-monitor webhook card. The configured
+ *  startupMessage is suppressed only after a liveness target exists, so a
+ *  dead control plane retains the old local startup fallback. */
 export async function runRestartWake(
   deps: RestartWakeDeps,
 ): Promise<RestartWakeResult> {
   const log = deps.log ?? ((line: string) => console.log(line));
   const now = deps.now ?? Date.now();
-  // G2: close the window this event left behind (flag on violation);
-  // runs on every session_start, startup or not (periodic tick).
   const audit = deps.auditState ?? defaultWakeAudit;
   const flag = wakeAuditCheck(audit, now);
   if (flag) log(flag);
@@ -582,63 +629,35 @@ export async function runRestartWake(
     );
     return { posted: false, reason: "no-channel" };
   }
-  // Consume the marker only on a real process start: in-process /new and
-  // /reload cycles must not burn it.
   const restartClass = readCleanStop(deps.stateDir, now);
-  if (restartClass === "planned") {
-    // #328: the startup message is the one post for a planned restart —
-    // the wake card is NOT sent (no hall-monitor card) and the
-    // startup-suppress flag stays unset, so the startupMessage post
-    // path posts as usual. No claim is taken: the next unclean start
-    // still claims and posts its card.
-    wakeAuditOutcome(audit, "suppressed-planned");
-    log("[wake] suppressed-planned: startup message is the post");
-    return {
-      posted: false,
-      reason: "suppressed-planned",
-      restartClass,
-    };
-  }
-  // #328: unclean start — the wake card is the one post; the
-  // startupMessage post is suppressed for this start (shared
-  // once-per-process flag, read by the discord.ts post sites). Set
-  // BEFORE the claim: a deduped crash-flap start must not add a
-  // second post, and a post-failed start documents itself via the
-  // post-failed line while the next start re-posts the card (G3).
+  // Planned and unclean starts both own exactly one webhook post. Set the
+  // suppression before the claim so a deduped crash-flap start also skips
+  // the configured startupMessage (#328).
   suppressStartupMessageForThisStart();
   const claim = claimWake(deps.stateDir, now, restartClass);
   if (!claim.claimed) {
     const prev = claim.prev ?? { t: now, klass: null, posted: false };
     const sameClass = prev.klass === null || prev.klass === restartClass;
-    // G1: the dedup path logs (the thin-record class is gone, #322).
     log(`[wake] dedup suppressed: age=${now - prev.t} same-class=${sameClass}`);
     wakeAuditOutcome(audit, "dedup");
     return { posted: false, reason: "dedup", restartClass };
   }
   const runs = readRunRecords(deps.runDir ?? defaultRunDir());
-  // Build the payload now (deterministic given the snapshot).
   const payload = buildWakePayload({
-    clean: false, // #328: the planned class returned above; only unclean posts
+    clean: restartClass === "planned",
     runs,
     now,
+    durablePath: durableTarget(deps, "back_online", restartClass, now),
+    durableLabel: "handover",
   });
   log(
     `[wake] restart class=${restartClass} inflight=${runs.filter((r) => r.state === "running").length}`,
   );
-  // hall-monitor#757 leg B: the wake is no longer a self-post (webhook
-  // or bot); ONE fire-and-forget back_online liveness event. The detail
-  // carries the pre-leg-B card text, plain (the italic channel markup is
-  // the webhook leg's format concern, not the event's). egressText stays
-  // the single egress choke point (docs/secret-censor.md): the line can
-  // be re-posted to the channel by hall-monitor, so it is censored here.
-  const detail = egressText(
-    payload.content.replace(/^\*/, "").replace(/\*$/, ""),
+  const ok = await sendLivenessEvent(
+    "back_online",
+    plainDetail(payload.content),
   );
-  const ok = await sendLivenessEvent("back_online", detail);
   if (ok) {
-    // G3: mark the claim posted — only a POSTED claim suppresses the
-    // next same-class start in-window; a crash between claim and post
-    // leaves posted=0, so the signal cannot go dark twice in a row.
     markWakePosted(deps.stateDir, now, restartClass);
     wakeAuditOutcome(audit, "posted");
     log(`[wake] posted: class=${restartClass}`);
@@ -658,5 +677,44 @@ export async function runRestartWake(
     reason: "post-failed",
     message: payload.content,
     restartClass,
+  };
+}
+
+/** In-place compactions have no respawn, so session_compact owns the one
+ *  webhook card itself. Managed handoff restarts skip this path and the
+ *  respawn's runRestartWake owns the card instead (no duplicate wake). */
+export async function runPostCompactWake(
+  deps: WakeDeps,
+): Promise<RestartWakeResult> {
+  const log = deps.log ?? ((line: string) => console.log(line));
+  const now = deps.now ?? Date.now();
+  if (resolveLivenessTarget() === null) {
+    log("[wake] no-channel: post-compaction event not sent");
+    return { posted: false, reason: "no-channel", restartClass: "planned" };
+  }
+  const runs = readRunRecords(deps.runDir ?? defaultRunDir());
+  const payload = buildWakePayload({
+    clean: true,
+    runs,
+    now,
+    durablePath: durableTarget(deps, "post_compact", "planned", now),
+    durableLabel: "handover",
+  });
+  const ok = await sendLivenessEvent("online", plainDetail(payload.content));
+  if (!ok) {
+    log("[wake] post-failed: the post-compaction event did not land");
+    return {
+      posted: false,
+      reason: "post-failed",
+      message: payload.content,
+      restartClass: "planned",
+    };
+  }
+  log("[wake] posted: class=planned (post-compaction)");
+  return {
+    posted: true,
+    reason: "posted",
+    message: payload.content,
+    restartClass: "planned",
   };
 }

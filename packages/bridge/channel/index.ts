@@ -131,6 +131,7 @@ import {
   isPiCompactInFlight,
   settlePiCompact,
 } from "./pi-compact-guard";
+import { schedulePostCompactWake } from "./post-compact-wake";
 import {
   amnesiaRequeue,
   clearQueuedInbound,
@@ -1768,16 +1769,13 @@ export default function (pi: ExtensionAPI) {
       }
     }
 
-    // Post-restart wake (issue #111, P0; hall-monitor#757 leg B): on a
-    // real process start (reason "startup"), the unclean class fires ONE
-    // fire-and-forget back_online liveness event to hall-monitor (the
-    // channel line arrives via the webhook leg, non-agent identity). Fire
-    // and forget: never blocks or fails startup; hall-monitor config
-    // unset = one local log line; two startups racing within 60s post
-    // once.
+    // #395: ONE hall-monitor webhook card + durable link per real restart.
+    // Fire-and-forget; a dead control plane keeps the startup fallback.
     void runRestartWake({
       reason: event?.reason,
       stateDir: rewakeStateDir,
+      handoverStoreDir: resolveHandoffSettings(ctx.cwd).storeDir,
+      durableRecord: true,
     })
       .then((r) => {
         if (r.posted) {
@@ -1787,23 +1785,15 @@ export default function (pi: ExtensionAPI) {
           return;
         }
         if (r.reason === "dedup") return; // a racing start owns the post
-        // #328: "suppressed-planned" falls through here too — the card
-        // is intentionally not sent, so nothing else wakes the agent;
-        // the kick keeps the survived queue alive (same as post-failed).
-        // #180: the wake post never lands — the wake inbound is what
-        // starts the run whose agent_end re-wakes the survived queue.
-        // Kick the oldest entry directly (the bridge is idle at
-        // startup; if a run is live, its agent_end owns the queue and
-        // the pop is left to it — no double delivery).
+        // No wake card: kick the survived queue directly. A live run's
+        // agent_end owns the pop instead, so this cannot double-deliver.
         const queued = ctx.isIdle() ? popOldestQueuedInbound() : null;
         if (queued) {
           console.log(
             `[channel] wake post failed: delivering queued inbound directly (${queued.channelId})`,
           );
-          // #328: mark the directly delivered id seen so an op-window
-          // replay (first poll after a rewound cursor) drops it instead
-          // of double-delivering (the kick bypasses the poller's
-          // seenDrop site).
+          // The kick bypasses seenDrop; mark the id so a rewound-cursor
+          // replay cannot deliver it a second time.
           markSeenDirectDelivery(queued.channelId, queued.msg.messageId);
           handleInbound(pi, queued.msg, ctx, true).catch((e) =>
             console.error(
@@ -2769,6 +2759,18 @@ export default function (pi: ExtensionAPI) {
     // session_before_compact). No size gate — every handoff-qualifying
     // compact rotates the session so /usage turns reset to 0 (issue #85).
     handoffRestartForSize(pi, ctx);
+    // jarate#395: an in-place compaction has no respawn to own the wake.
+    // A managed handoff restart skips this card; its respawn posts one.
+    const managedRestart =
+      isHandoffRestartArmed() && Boolean(process.env.XDG_RUNTIME_DIR);
+    if (!managedRestart && !isFleetRun()) {
+      const ch = lastActiveChannel ?? getDefaultChannel(channels);
+      schedulePostCompactWake({
+        ch,
+        stateDir: path.join(ctx.cwd, ".tmp"),
+        handoverStoreDir: resolveHandoffSettings(ctx.cwd).storeDir,
+      });
+    }
   });
   pi.on("session_compact_failed", compactFailureHandler(pi, settleCompacting));
 
