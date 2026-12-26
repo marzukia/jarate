@@ -657,9 +657,9 @@ export function beginCompacting(
   console.log(`[op:${label}] window open for ${ch.id}`);
 }
 
-/** Deliver ONE queued inbound that was waiting out a compaction (same
- *  re-wake as the agent_end path). No-op when a run is already active:
- *  that run's agent_end drains the rest. */
+/** Deliver ONE queued inbound when idle (the agent_end, compaction-settle,
+ *  and agent_settled re-wake paths). No-op when a run is already active:
+ *  that run's agent_end or agent_settled drains the rest. */
 export function drainQueuedAfterCompact(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
@@ -3120,6 +3120,14 @@ export default function (pi: ExtensionAPI) {
   // guards (isCompacting, fresh window) make a double-fire safe.
   pi.on("agent_settled", (_event, ctx) => {
     autoCompactByToken(pi, ctx);
+    if (
+      ctx.isIdle() &&
+      !ctx.hasPendingMessages?.() &&
+      interruptingChannels.size === 0 &&
+      compactingChannels.size === 0 &&
+      !isPiCompactInFlight()
+    )
+      drainQueuedAfterCompact(pi, ctx);
   });
 }
 

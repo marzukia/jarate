@@ -1150,6 +1150,65 @@ describe("extension handlers (A1/A2/A4)", () => {
     expect(midTurnQueues.has("ch1")).toBe(false); // queue drained
   });
 
+  test("agent_settled drains an inbound queued in the agent_end gap (#419)", async () => {
+    // Establish the channel, then model pi's run-active flag. The final POST
+    // holds agent_end open after its re-wake pop; the late inbound therefore
+    // takes gateForRewake's busy path and has no later agent_end of its own.
+    await handleInbound(pi, inbound("seed", "seed"), ctx);
+    let idle = false;
+    ctx.isIdle = () => idle;
+    let releaseFinal!: () => void;
+    let markFinalStarted!: () => void;
+    const finalGate = new Promise<void>((r) => (releaseFinal = r));
+    const finalStarted = new Promise<void>((r) => (markFinalStarted = r));
+    const prevFetch = globalThis.fetch;
+    globalThis.fetch = (async (url: any, init?: any) => {
+      const body = init?.body ? JSON.parse(String(init.body)) : null;
+      if (
+        init?.method === "POST" &&
+        typeof body?.content === "string" &&
+        body.content.includes("final answer")
+      ) {
+        markFinalStarted();
+        await finalGate;
+      }
+      return prevFetch(url, init);
+    }) as any;
+    try {
+      const ae = handlers.agent_end(
+        {
+          messages: [
+            {
+              role: "assistant",
+              content: [{ type: "text", text: "final answer" }],
+            },
+          ],
+        },
+        ctx,
+      );
+      await finalStarted;
+      await handleInbound(pi, inbound("late inbound", "late"), ctx);
+      expect(midTurnQueues.get("ch1")?.[0].msg.messageId).toBe("late");
+      expect(sent.some((s) => s.m?.details?.messageId === "late")).toBe(false);
+
+      // _emitAgentSettled clears the run flag only after agent_end resolves.
+      releaseFinal();
+      await ae;
+      idle = true;
+      await handlers.agent_settled?.({ type: "agent_settled" }, ctx);
+      await new Promise<void>((r) => setImmediate(r));
+
+      // No /stop: the settled drain must start the queued message exactly once.
+      expect(
+        sent.filter((s) => s.m?.details?.messageId === "late"),
+      ).toHaveLength(1);
+      expect(midTurnQueues.has("ch1")).toBe(false);
+    } finally {
+      releaseFinal();
+      globalThis.fetch = prevFetch;
+    }
+  });
+
   test("multiple mid-turn inbounds re-wake in order (FIFO)", async () => {
     ctx.isIdle = () => false;
     await handleInbound(pi, inbound("first", "m1"), ctx);
