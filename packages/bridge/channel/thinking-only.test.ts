@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { EarlySentSet } from "./early-send";
 import {
   detectThinkingOnlyStop,
   MAX_REWAKES,
@@ -103,9 +104,16 @@ describe("detectThinkingOnlyStop (the structural gate)", () => {
 describe("runHadVisibleOutput (the live-forwarded final check)", () => {
   test("an earlySent assistant message -> true", () => {
     const m = asst([{ type: "text", text: "live" }]);
-    const ws = new WeakSet<object>();
+    const ws = new EarlySentSet();
     ws.add(m);
     expect(runHadVisibleOutput([m], ws)).toBe(true);
+  });
+
+  test("a suppressed earlySent assistant message -> false", () => {
+    const m = asst([{ type: "text", text: "duplicate" }]);
+    const handled = new EarlySentSet();
+    handled.suppress(m);
+    expect(runHadVisibleOutput([m], handled)).toBe(false);
   });
 
   test("no earlySent member -> false", () => {
@@ -166,7 +174,7 @@ describe("the nudge wording (deterministic, no model phrasing)", () => {
 
 describe("noFinalsLegs (the agent_end wiring, the t4083 size-gate move)", () => {
   const sent: string[] = [];
-  const nudges: number[] = [];
+  const nudges: { text: string; displayBody: string }[] = [];
   const deps = (over: Partial<NoFinalsLegs> = {}): NoFinalsLegs => {
     sent.length = 0;
     nudges.length = 0;
@@ -179,8 +187,8 @@ describe("noFinalsLegs (the agent_end wiring, the t4083 size-gate move)", () => 
         sent.push(t);
         return { success: true };
       },
-      sendToPi: () => {
-        nudges.push(1);
+      sendToPi: (_pi, _channelId, text, _title, displayBody) => {
+        nudges.push({ text, displayBody });
         return true;
       },
       pi: {} as NoFinalsLegs["pi"],
@@ -220,6 +228,52 @@ describe("noFinalsLegs (the agent_end wiring, the t4083 size-gate move)", () => 
     expect(sent[0]).toContain(`re-wake 1/${MAX_REWAKES}`);
     expect(nudges.length).toBe(1);
     expect(counterCount()).toBe(1);
+  });
+
+  test("a suppressed earlier final does not hide the thinking-only guard", async () => {
+    const earlier = asst([{ type: "text", text: "duplicate final" }]);
+    const earlySent = new EarlySentSet();
+    earlySent.suppress(earlier);
+    const ok = await noFinalsLegs(
+      [],
+      deps({
+        msgs: [earlier, ...thinkingOnlyMsgs()],
+        earlySent,
+      }),
+    );
+    expect(ok).toBe(false);
+    expect(sent[0]).toContain("[thinking-only stop]");
+    expect(sent[0]).toContain(`re-wake 1/${MAX_REWAKES}`);
+    expect(nudges).toHaveLength(1);
+    expect(counterCount()).toBe(1);
+  });
+
+  test("two inbounds: the class line and nudge name the latest dropped inbound", async () => {
+    const inbound = (id: string, body: string) => ({
+      customType: "channel-inbound",
+      details: { messageId: id, body },
+    });
+    const ok = await noFinalsLegs(
+      [],
+      deps({
+        msgs: [
+          inbound("m1", "first inbound body"),
+          inbound("m2", "second inbound body"),
+          // A synthetic nudge has no source id and must not mask m2.
+          { customType: "channel-inbound", details: { body: "nudge" } },
+          ...thinkingOnlyMsgs(),
+        ],
+      }),
+    );
+    expect(ok).toBe(false);
+    expect(sent[0]).toContain("dropped inbound m2");
+    expect(sent[0]).toContain("second inbound body");
+    expect(sent[0]).not.toContain("first inbound body");
+    expect(nudges).toHaveLength(1);
+    expect(nudges[0].text).toContain("dropped inbound m2");
+    expect(nudges[0].text).toContain("second inbound body");
+    expect(nudges[0].displayBody).toContain("dropped inbound m2");
+    expect(nudges[0].displayBody).toContain("second inbound body");
   });
 
   test("the (MAX+1)th silent run: 'lane left for roll', no nudge, no reset", async () => {

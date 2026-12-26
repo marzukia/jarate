@@ -67,17 +67,65 @@ export function detectThinkingOnlyStop(messages: unknown[]): boolean {
   return false;
 }
 
+/** The source inbound for a thinking-only diagnostic. */
+export interface DroppedInbound {
+  id: string;
+  body: string;
+}
+
 /**
- * True when the run already produced visible output: an assistant
- * message live-forwarded at message_end (the earlySent WeakSet, live.ts
- * - the same set collectFinals consults).
+ * Find the most recent channel inbound in the run transcript. agent_end
+ * receives the custom channel-inbound messages as well as assistant steps;
+ * scanning backwards keeps the diagnostic on the inbound that started the
+ * unanswered turn rather than an earlier, already-answered inbound.
+ */
+export function findDroppedInbound(messages: unknown[]): DroppedInbound | null {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = (messages[i] ?? {}) as any;
+    if (m?.customType !== "channel-inbound") continue;
+    const details = m.details ?? {};
+    const ids = Array.isArray(details.messageIds) ? details.messageIds : [];
+    const id = details.messageId ?? ids[ids.length - 1];
+    const body =
+      typeof details.body === "string"
+        ? details.body
+        : typeof m.content === "string"
+          ? m.content
+          : "";
+    // Synthetic nudges and scheduled wakes also use channel-inbound, but
+    // have no Discord source id; never mistake one for the dropped inbound.
+    if (id === undefined || id === null || id === "") continue;
+    return { id: String(id), body };
+  }
+  return null;
+}
+
+/** A bounded, single-line source description for channel diagnostics. */
+function droppedInboundDiagnostic(source: DroppedInbound | null): string {
+  if (!source) return "";
+  const body =
+    source.body.length > 280 ? `${source.body.slice(0, 277)}...` : source.body;
+  return `dropped inbound ${source.id}: ${JSON.stringify(body)}`;
+}
+
+/**
+ * True when the run already produced visible output. EarlySentSet records
+ * every message handled at message_end, including deliberate no-posts;
+ * its suppressed dimension lets collectFinals skip those messages without
+ * hiding the thinking-only stop. Plain WeakSet callers remain supported.
  */
 export function runHadVisibleOutput(
   messages: unknown[],
   earlySent: WeakSet<object>,
 ): boolean {
+  const tracking = earlySent as WeakSet<object> & {
+    wasSuppressed?: (message: object) => boolean;
+  };
   return messages.some(
-    (m) => (m as any)?.role === "assistant" && earlySent.has(m as object),
+    (m) =>
+      (m as any)?.role === "assistant" &&
+      earlySent.has(m as object) &&
+      !tracking.wasSuppressed?.(m as object),
   );
 }
 
@@ -185,12 +233,15 @@ export async function noFinalsLegs(
   const visibleOut = runHadVisibleOutput(d.msgs, d.earlySent);
   if (visibleOut) thinkingOnlyReset(d.stateDir, d.channelId);
   if (!visibleOut && detectThinkingOnlyStop(d.msgs)) {
+    const source = findDroppedInbound(d.msgs);
+    const sourceNote = source ? `; ${droppedInboundDiagnostic(source)}` : "";
+    const nudgeSource = source ? ` ${droppedInboundDiagnostic(source)}.` : "";
     if (d.userStoppedRun) {
       // A user-stopped thinking-only run: the stop is operator intent -
       // the class line only (visibility), no counter bump, no nudge.
       try {
         const r = await d.send(
-          `[thinking-only stop] user-stopped turn ended without visible output (jarate #410); no re-wake`,
+          `[thinking-only stop] user-stopped turn ended without visible output (jarate #410)${sourceNote}; no re-wake`,
         );
         if (!r.success)
           console.error(
@@ -202,7 +253,7 @@ export async function noFinalsLegs(
     const n = thinkingOnlyBump(d.stateDir, d.channelId);
     const action = thinkingOnlyAction(n);
     const line =
-      `[thinking-only stop] the turn ended without visible output (jarate #410); ` +
+      `[thinking-only stop] the turn ended without visible output (jarate #410)${sourceNote}; ` +
       (action === "rewake"
         ? `re-wake ${n}/${MAX_REWAKES}`
         : "lane left for roll");
@@ -217,9 +268,9 @@ export async function noFinalsLegs(
       d.sendToPi(
         d.pi,
         d.channelId,
-        NUDGE_TEXT,
+        `${NUDGE_TEXT}${nudgeSource}`,
         "thinking-only nudge",
-        NUDGE_BODY,
+        `${NUDGE_BODY}${nudgeSource}`,
       );
     return false; // no reset: the guard-fire path kept userStoppedRun
   }

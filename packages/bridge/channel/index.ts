@@ -2644,7 +2644,7 @@ export default function (pi: ExtensionAPI) {
       // Silence chosen (no content beyond NO_REPLY lines) or #398 dedup:
       // close the turn (ack + live text) without posting. earlySent keeps
       // collectFinals from re-posting it at agent_end.
-      earlySent.add(msg);
+      earlySent.suppress(msg);
       if (isLiveTextChannel(ch)) await deleteLiveText(ch);
       if (ch.type === "discord") {
         const inboundId = lastInboundIds.get(ch.id);
