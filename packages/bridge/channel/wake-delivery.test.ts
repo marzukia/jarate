@@ -8,6 +8,7 @@ import { loadRewakeQueue, rewakeAddPending } from "./restart-queue";
 import {
   buildWakePayload,
   runPostCompactWake,
+  runRestartWake,
   writeCleanStop,
 } from "./restart-wake";
 import {
@@ -95,9 +96,34 @@ describe("jarate#395 durable wake cards", () => {
     expect(calls).toHaveLength(1);
     expect(calls[0].body.event).toBe("online");
     expect(calls[0].body.detail).toBe(
-      `restart-wake · planned · [handover](file://${doc})`,
+      `*restart-wake · planned · [handover](file://${doc})*`,
     );
     expect(calls[0].body.detail.split("\n")).toHaveLength(1);
+  });
+
+  test("restart detail retains italic markup and the durable file link", async () => {
+    const stateDir = path.join(tmp, "restart-markdown");
+    const durablePath = path.join(tmp, "20261226-1744-002q1g0n.md");
+    fs.writeFileSync(durablePath, "# durable handover\n");
+    writeCleanStop(stateDir, new Date(T0 - 1_000));
+    const calls = fakeLiveness();
+    const result = await runRestartWake({
+      reason: "startup",
+      stateDir,
+      runDir: path.join(tmp, "restart-runs"),
+      now: T0,
+      durablePath,
+      durableLabel: "handover",
+      log: () => {},
+    });
+    expect(result.posted).toBe(true);
+    expect(calls).toHaveLength(1);
+    const detail = calls[0].body.detail;
+    expect(detail).toBe(
+      `*restart-wake · planned · [handover](${pathToFileURL(durablePath).href})*`,
+    );
+    expect(detail.split("\n")).toHaveLength(1);
+    expect(detail.match(/\]\(/g)).toHaveLength(1);
   });
 
   test("a restart summarizes N pending rows into one linked webhook", async () => {

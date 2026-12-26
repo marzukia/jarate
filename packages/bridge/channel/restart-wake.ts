@@ -603,8 +603,11 @@ function durableTarget(
   );
 }
 
-function plainDetail(content: string): string {
-  return egressText(content.replace(/^\*/, "").replace(/\*$/, ""));
+/** The hall-monitor webhook leg posts this detail verbatim, so retain the
+ *  payload's outer asterisks: they are the Discord italic markup. The
+ *  egress choke point still censors the complete line before it leaves. */
+function wakeDetail(content: string): string {
+  return egressText(content);
 }
 
 /** One full wake cycle. The caller must fire and forget:
@@ -658,7 +661,7 @@ export async function runRestartWake(
   );
   const ok = await sendLivenessEvent(
     "back_online",
-    plainDetail(payload.content),
+    wakeDetail(payload.content),
   );
   if (ok) {
     markWakePosted(deps.stateDir, now, restartClass);
@@ -709,7 +712,7 @@ export async function runPostCompactWake(
     durablePath: durableTarget(deps, "post_compact", "planned", now),
     durableLabel: "handover",
   });
-  const ok = await sendLivenessEvent("online", plainDetail(payload.content));
+  const ok = await sendLivenessEvent("online", wakeDetail(payload.content));
   if (!ok) {
     log("[wake] post-failed: the post-compaction event did not land");
     return {
