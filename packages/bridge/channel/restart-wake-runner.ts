@@ -1,6 +1,7 @@
 // restart-wake-runner.ts — joins the durable replay snapshot to the one
 // webhook wake without growing the session_start god-file wiring.
 
+import { drainQueuedInbound } from "./idle-drain";
 import { resolveLivenessTarget } from "./liveness-event";
 import {
   type RestartWakeDeps,
@@ -45,7 +46,10 @@ export function launchRestartWakeWithReplay(
   direct: {
     isIdle: () => boolean;
     popOldest: () => { channelId: string; msg: ChannelMessage } | null;
-    deliver: (queued: { channelId: string; msg: ChannelMessage }) => void;
+    deliver: (queued: {
+      channelId: string;
+      msg: ChannelMessage;
+    }) => void | Promise<void>;
   },
   after?: Promise<unknown>,
 ): Promise<void> {
@@ -60,14 +64,18 @@ export function launchRestartWakeWithReplay(
             return;
           }
           if (r.reason === "dedup") return; // a racing start owns the post
-          // No wake card: kick the survived queue directly. A live run's
-          // agent_end owns the pop instead, so this cannot double-deliver.
-          const queued = direct.isIdle() ? direct.popOldest() : null;
-          if (!queued) return;
-          console.log(
-            `[channel] wake post failed: delivering queued inbound directly (${queued.channelId})`,
-          );
-          direct.deliver(queued);
+          // No wake card: kick the survived queue through the same guarded
+          // drain as the other idle owners.
+          return drainQueuedInbound({
+            isIdle: direct.isIdle,
+            popOldest: direct.popOldest,
+            deliver: (queued) => {
+              console.log(
+                `[channel] wake post failed: delivering queued inbound directly (${queued.channelId})`,
+              );
+              return direct.deliver(queued);
+            },
+          });
         })
         .catch((e) =>
           console.error("[wake] restart wake failed:", sanitizeUnknownValue(e)),
