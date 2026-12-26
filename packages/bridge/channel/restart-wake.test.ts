@@ -451,9 +451,9 @@ describe("runRestartWake (issue #111; hall-monitor#757 leg B)", () => {
     const posted = JSON.parse(fl.calls[0].body ?? "{}");
     expect(posted.agent).toBe(LIVENESS_ENV.agent);
     expect(posted.event).toBe("back_online");
-    // plain (the italic channel markup is the webhook leg's concern)
+    // hall-monitor posts the detail verbatim, including the italic markup.
     expect(posted.detail).toBe(
-      "restart-wake \u00b7 unplanned \u00b7 in-flight 1",
+      "*restart-wake \u00b7 unplanned \u00b7 in-flight 1*",
     );
     // the result message still carries the pre-leg-B shape (logs/audit)
     expect(r.message).toBe(
@@ -461,7 +461,7 @@ describe("runRestartWake (issue #111; hall-monitor#757 leg B)", () => {
     );
   });
 
-  test("unclean, zero inflight = the plain unplanned line (no suffix)", async () => {
+  test("unclean, zero inflight = the italic unplanned line (no suffix)", async () => {
     const fl = fakeLiveness([200]);
     fl.arm();
     const r = await runRestartWake({
@@ -475,7 +475,7 @@ describe("runRestartWake (issue #111; hall-monitor#757 leg B)", () => {
     expect(r.posted).toBe(true);
     expect(r.restartClass).toBe("unclean");
     const posted = JSON.parse(fl.calls[0].body ?? "{}");
-    expect(posted.detail).toBe("restart-wake \u00b7 unplanned");
+    expect(posted.detail).toBe("*restart-wake \u00b7 unplanned*");
   });
 
   test("dedup: second startup within the 5m window of a posted claim does not post", async () => {
