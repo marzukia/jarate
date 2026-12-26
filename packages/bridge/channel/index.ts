@@ -3584,8 +3584,15 @@ export async function handleInbound(
   const hold = inboundHold(ch.id, storeDir, () =>
     drainQueuedAfterCompact(pi, ctx),
   );
+  // Capture the drain guard with the other gate inputs. Attachments await
+  // before gateForRewake re-checks the live drain state, so a newer inbound
+  // must stay queued even when the older drain settles during that await.
   const runActive =
-    !forceDirect && (!ctx.isIdle() || ctx.hasPendingMessages?.() || hold);
+    !forceDirect &&
+    (!ctx.isIdle() ||
+      ctx.hasPendingMessages?.() ||
+      hold ||
+      isIdleDrainInFlight());
   // #39: while held, EVERY plain message (attachments included) buffers in
   // the re-wake queue without starting a run — even while idle. The buffer
   // drains on /hold off. Held messages never arm the mid-run interrupt:
