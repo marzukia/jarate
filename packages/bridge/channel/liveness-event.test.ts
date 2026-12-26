@@ -95,6 +95,15 @@ describe("resolveLivenessTarget (hall-monitor#757 leg B)", () => {
     });
   });
 
+  test("a base ending /api/fleet is normalized to /api (#401: the deployed conf shape)", () => {
+    armEnv({
+      JARATE_INBOX_URL: "http://hm.example/api/fleet",
+      JARATE_INBOX_KEY: "k1",
+      JARATE_INBOX_AGENT: "agent1",
+    });
+    expect(resolveLivenessTarget()?.base).toBe("http://hm.example/api");
+  });
+
   test("trailing slashes on the base are stripped", () => {
     armEnv({
       JARATE_INBOX_URL: "http://hm.example/api///",
