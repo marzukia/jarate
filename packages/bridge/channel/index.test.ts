@@ -1375,6 +1375,104 @@ describe("extension handlers (A1/A2/A4)", () => {
     }
   });
 
+  test("idle drain re-checks admission after an older drain finishes during a newer attachment (#419 inverse FIFO)", async () => {
+    const withAttachment = (body: string, id: string, url: string) => {
+      const msg = inbound(body, id);
+      msg.attachments = [
+        {
+          id: `${id}-attachment`,
+          filename: `${id}.txt`,
+          contentType: "text/plain",
+          size: 1,
+          url,
+        },
+      ];
+      return msg;
+    };
+    const old = withAttachment("old", "old", "https://attachments.test/old");
+    const middle = inbound("middle", "middle");
+    const newer = withAttachment("new", "new", "https://attachments.test/new");
+    const prevFetch = globalThis.fetch;
+    let oldDownloads = 0;
+    let newDownloads = 0;
+    let releaseOldDrain!: () => void;
+    let markOldDrainStarted!: () => void;
+    const oldDrainGate = new Promise<void>((r) => (releaseOldDrain = r));
+    const oldDrainStarted = new Promise<void>((r) => (markOldDrainStarted = r));
+    let releaseNew!: () => void;
+    let markNewStarted!: () => void;
+    const newGate = new Promise<void>((r) => (releaseNew = r));
+    const newStarted = new Promise<void>((r) => (markNewStarted = r));
+    globalThis.fetch = (async (url: any, init?: any) => {
+      const target = String(url);
+      if (target.includes("attachments.test/old")) {
+        oldDownloads++;
+        if (oldDownloads === 2) {
+          markOldDrainStarted();
+          await oldDrainGate;
+        }
+      }
+      if (target.includes("attachments.test/new")) {
+        newDownloads++;
+        if (newDownloads === 1) {
+          markNewStarted();
+          await newGate;
+        }
+      }
+      return prevFetch(url, init);
+    }) as any;
+    try {
+      // Queue old and middle while busy. Start the newer attachment while
+      // idle, then let the settled drain pop and finish old during that await.
+      ctx.isIdle = () => false;
+      await handleInbound(pi, old, ctx);
+      await handleInbound(pi, middle, ctx);
+      clearAllInterrupts();
+      expect(
+        midTurnQueues.get("ch1")?.map((entry) => entry.msg.messageId),
+      ).toEqual(["old", "middle"]);
+
+      ctx.isIdle = () => true;
+      const newInbound = handleInbound(pi, newer, ctx);
+      await newStarted;
+      const firstSettle = handlers.agent_settled?.(
+        { type: "agent_settled" },
+        ctx,
+      );
+      await oldDrainStarted;
+      releaseOldDrain();
+      await firstSettle;
+
+      // The older drain has finished, but middle is still queued. The newer
+      // inbound must make its admission decision now, not from its earlier
+      // runActive=false snapshot.
+      releaseNew();
+      await newInbound;
+      clearAllInterrupts();
+
+      // Drain the remaining entries through the real settled path.
+      for (let i = 0; i < 2; i++) {
+        await handlers.agent_settled?.({ type: "agent_settled" }, ctx);
+        for (let j = 0; j < 20; j++)
+          await new Promise<void>((r) => setImmediate(r));
+      }
+      const delivered = sent
+        .filter((s) => s.m?.customType === "channel-inbound")
+        .map((s) => s.m.details?.messageId);
+      expect(delivered).toEqual(["old", "middle", "new"]);
+      for (const id of ["old", "middle", "new"])
+        expect(
+          delivered.filter((deliveredId) => deliveredId === id),
+        ).toHaveLength(1);
+      expect(midTurnQueues.has("ch1")).toBe(false);
+    } finally {
+      releaseOldDrain();
+      releaseNew();
+      clearAllInterrupts();
+      globalThis.fetch = prevFetch;
+    }
+  });
+
   test("multiple mid-turn inbounds re-wake in order (FIFO)", async () => {
     ctx.isIdle = () => false;
     await handleInbound(pi, inbound("first", "m1"), ctx);
