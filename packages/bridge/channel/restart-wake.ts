@@ -11,8 +11,8 @@
 // live marker remain the independent signal). An event POST failure is
 // log-only, never a startup failure.
 //
-// The event detail carries the pre-leg-B card text, plain (the italic
-// channel markup is the webhook leg's format concern, not the event's):
+// The event detail carries the pre-leg-B card text, including its italic
+// markup: hall-monitor's webhook leg posts the detail verbatim.
 //   - `restart-wake · unplanned` — the unplanned-restart signal
 //   - bg runs in flight at restart: a compact suffix on the SAME line:
 //     `restart-wake · unplanned · in-flight N` (N = count of
@@ -198,9 +198,9 @@ export const WAKE_TAG = "restart-wake \u00b7";
 
 /** The wake post body: ONE short italic content line (Andryo 2026-10-31
  *  - machine surfaces are plain text + italics, no embeds). Kept since
- *  leg B: the event detail is derived from this line (the channel
- *  markup is the webhook leg's concern; the result's `message` field
- *  still carries the pre-leg-B shape for logs/audit). */
+ *  leg B: the event detail preserves this line's markup because
+ *  hall-monitor posts it verbatim; the result's `message` field still
+ *  carries the same shape for logs/audit). */
 export interface WakePayload {
   content: string;
 }
