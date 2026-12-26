@@ -33,6 +33,7 @@ import {
 } from "./discord";
 import { fmtTokensLC } from "./format";
 import { resolveHandoffSettings } from "./handover";
+import { drainQueuedInbound } from "./idle-drain";
 import {
   agentBusy,
   beginCompacting,
@@ -623,17 +624,16 @@ export async function runChannelCommand(
       // loop (agent_end) chains the rest, one run each, in order.
       if (depth === 0) return { immediate: machine("[ok] hold off") };
       if (ctx.isIdle() && !isCompacting(ch.id)) {
-        const entry = popChannelQueuedInbound(ch.id);
-        // Awaits the drained inbound: its send must finish before this
-        // command's reply lands, or the in-flight drain can leak into the
-        // next message's turn (and the next test, in the suite).
-        if (entry)
-          await handleInbound(pi, entry.msg, ctx, true).catch((e) => {
-            console.error(
-              "[channel] hold drain failed:",
-              sanitizeUnknownValue(e),
-            );
-          });
+        await drainQueuedInbound({
+          isIdle: () => ctx.isIdle(),
+          popOldest: () => popChannelQueuedInbound(ch.id),
+          deliver: (entry) => handleInbound(pi, entry.msg, ctx, true),
+        }).catch((e) => {
+          console.error(
+            "[channel] hold drain failed:",
+            sanitizeUnknownValue(e),
+          );
+        });
         return {
           immediate: machine(`[ok] hold off - ${depth} in line, running`),
         };
