@@ -530,8 +530,8 @@ export function truncateLiveText(text: string, tail = LIVE_TEXT_TAIL): string {
   return `…${text.slice(-tail)}`;
 }
 
-/** Messages already forwarded by the message_end path — agent_end skips them. */
-export const earlySent = new WeakSet<object>();
+/** Messages handled by message_end; the sibling module also tracks no-posts. */
+export { earlySent } from "./early-send";
 
 /** Strip leaked Qwen thinking tags (
  /

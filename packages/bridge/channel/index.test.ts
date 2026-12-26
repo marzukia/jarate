@@ -16,6 +16,7 @@ import extension, {
   autoCompactByToken,
   bashToolEssential,
   buildRepliedMessageBlock,
+  CHANNEL_MSG_TYPE,
   chunkText,
   clearAllCompacting,
   clearAllInterrupts,
@@ -2933,6 +2934,59 @@ describe("extension handlers (A1/A2/A4)", () => {
       )
       .map((c) => JSON.parse(c.body).content);
     expect(after.some((t) => t.includes("hourly pulse"))).toBe(false);
+  });
+
+  test("#410: a suppressed earlier final still gets the guard and names the latest inbound", async () => {
+    await handleInbound(pi, inbound("first inbound body", "m1"), ctx);
+    await handleInbound(pi, inbound("second inbound body", "m2"), ctx);
+    await handlers.turn_start(null, ctx);
+    const inboundMessages = sent
+      .map((s) => s.m)
+      .filter((m) => m?.customType === CHANNEL_MSG_TYPE);
+    expect(inboundMessages).toHaveLength(2);
+
+    const landed =
+      "the 09:00 hourly pulse landed: 12 checks green, 0 failures, queue drained";
+    chsendDedupNote(landed);
+    const drifted = {
+      role: "assistant",
+      content: [
+        {
+          type: "text",
+          text: "done: The 09:00 hourly pulse LANDED: 12 checks green, 0 failures, queue drained",
+        },
+      ],
+    };
+    await handlers.message_end({ message: drifted }, ctx);
+    const thinking = {
+      role: "assistant",
+      content: [{ type: "thinking", thinking: "cut mid-sentence" }],
+    };
+    await handlers.agent_end(
+      { messages: [...inboundMessages, drifted, thinking] },
+      ctx,
+    );
+
+    const posts = fetchCalls
+      .filter(
+        (c) => c.method === "POST" && c.url.endsWith("/channels/ch1/messages"),
+      )
+      .map((c) => String(JSON.parse(c.body).content));
+    const classPosts = posts.filter((t) => t.includes("[thinking-only stop]"));
+    expect(classPosts).toHaveLength(1);
+    expect(classPosts[0]).toContain("dropped inbound m2");
+    expect(classPosts[0]).toContain("second inbound body");
+    expect(classPosts[0]).toContain("re-wake 1/2");
+    expect(classPosts[0]).not.toContain("first inbound body");
+
+    const nudge = sent.find(
+      (s) => s.m?.details?.title === "thinking-only nudge",
+    );
+    expect(nudge).toBeDefined();
+    expect(nudge!.m.content).toContain("dropped inbound m2");
+    expect(nudge!.m.content).toContain("second inbound body");
+    expect(nudge!.m.details.body).toContain("dropped inbound m2");
+    expect(nudge!.m.details.body).toContain("second inbound body");
   });
 
   test("#398: a final with DIFFERENT content still posts (no over-suppression)", async () => {
