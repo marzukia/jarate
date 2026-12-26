@@ -19,6 +19,33 @@ export function isIdleDrainInFlight(): boolean {
   return inFlight;
 }
 
+export interface RewakeAdmissionContext {
+  isIdle: () => boolean;
+  hasPendingMessages?: () => boolean | undefined;
+}
+
+/** Decide admission at the send/queue gate. Run, drain, and queue state must
+ *  be read here because attachment preprocessing can span drain completions. */
+export function shouldQueueForRewake(
+  held: boolean,
+  forceDirect: boolean,
+  hold: boolean,
+  ctx: RewakeAdmissionContext,
+  hasQueued: () => boolean,
+): boolean {
+  if (held) return true;
+  // A drained entry is already owned by the drain and must not re-queue
+  // behind the entries that were already waiting behind it.
+  if (forceDirect) return false;
+  return (
+    !ctx.isIdle() ||
+    Boolean(ctx.hasPendingMessages?.()) ||
+    hold ||
+    isIdleDrainInFlight() ||
+    hasQueued()
+  );
+}
+
 /** Pop and deliver at most one entry. All drain owners share this guard so
  *  a second settle cannot pop ahead of an entry still being prepared. */
 export async function drainQueuedInbound<T>(
