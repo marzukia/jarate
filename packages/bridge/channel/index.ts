@@ -92,6 +92,7 @@ import {
   runSessionStartAskCheck,
   shouldHandoff,
 } from "./handover";
+import { drainQueuedInbound, isIdleDrainInFlight } from "./idle-drain";
 import {
   armInbox,
   consumeRecordedByRef,
@@ -657,20 +658,24 @@ export function beginCompacting(
   console.log(`[op:${label}] window open for ${ch.id}`);
 }
 
-/** Deliver ONE queued inbound when idle (the agent_end, compaction-settle,
- *  and agent_settled re-wake paths). No-op when a run is already active:
- *  that run's agent_end or agent_settled drains the rest. */
+/** Deliver ONE queued inbound through the shared idle-drain guard. The
+ *  optional predicate lets agent_end hand off before pi clears its public
+ *  idle flag; every other owner uses the context's idle state. */
 export function drainQueuedAfterCompact(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
-): void {
-  if (!ctx.isIdle()) return;
-  const queued = popOldestQueuedInbound();
-  if (!queued) return;
-  console.log(
-    `[channel] compaction settled: re-waking queued inbound (${queued.channelId})`,
-  );
-  handleInbound(pi, queued.msg, ctx, true).catch((e) => {
+  isIdle: () => boolean = () => ctx.isIdle(),
+): Promise<void> {
+  return drainQueuedInbound({
+    isIdle,
+    popOldest: popOldestQueuedInbound,
+    deliver: (queued) => {
+      console.log(
+        `[channel] idle drain: re-waking queued inbound (${queued.channelId})`,
+      );
+      return handleInbound(pi, queued.msg, ctx, true);
+    },
+  }).catch((e) => {
     console.error(
       "[channel] post-compact re-wake failed:",
       sanitizeUnknownValue(e),
@@ -811,16 +816,7 @@ export async function runMidRunInterrupt(
           await new Promise((r) => setTimeout(r, 25));
         }
       }
-      if (ctx.isIdle()) {
-        const queued = popOldestQueuedInbound();
-        if (queued)
-          handleInbound(pi, queued.msg, ctx, true).catch((e) => {
-            console.error(
-              "[channel] cancel re-wake failed:",
-              sanitizeUnknownValue(e),
-            );
-          });
-      }
+      void drainQueuedAfterCompact(pi, ctx);
       return;
     }
     if (!ctx.isIdle()) {
@@ -1790,7 +1786,7 @@ export default function (pi: ExtensionAPI) {
             // The kick bypasses seenDrop; mark the id so a rewound-cursor
             // replay cannot deliver it a second time.
             markSeenDirectDelivery(queued.channelId, queued.msg.messageId);
-            handleInbound(pi, queued.msg, ctx, true).catch((e) =>
+            return handleInbound(pi, queued.msg, ctx, true).catch((e) =>
               console.error(
                 "[channel] wake-fail direct delivery failed:",
                 sanitizeUnknownValue(e),
@@ -2967,17 +2963,9 @@ export default function (pi: ExtensionAPI) {
           `[channel] re-wake deferred: interrupt in flight (${[...interruptingChannels].join(", ")})`,
         );
       } else {
-        const queued = popOldestQueuedInbound();
-        if (queued) {
-          console.log(
-            `[channel] re-wake: starting run for queued mid-turn inbound (${queued.channelId})`,
-          );
-          try {
-            await handleInbound(pi, queued.msg, ctx, true);
-          } catch (e) {
-            console.error("[channel] re-wake failed:", sanitizeUnknownValue(e));
-          }
-        }
+        // agent_end runs before pi clears its public idle flag. The shared
+        // drain still serializes the handoff and guards newer inbounds.
+        await drainQueuedAfterCompact(pi, ctx, () => true);
       }
 
       if (!ch) return;
@@ -3127,7 +3115,7 @@ export default function (pi: ExtensionAPI) {
       compactingChannels.size === 0 &&
       !isPiCompactInFlight()
     )
-      drainQueuedAfterCompact(pi, ctx);
+      return drainQueuedAfterCompact(pi, ctx);
   });
 }
 
@@ -3613,7 +3601,8 @@ export async function handleInbound(
     display: string,
     armInterrupt = true,
   ): boolean => {
-    if (!held && !runActive) return false;
+    if (!held && !runActive && (forceDirect || !isIdleDrainInFlight()))
+      return false;
     // While compacting the message waits the line WITHOUT arming the
     // mid-run interrupt (an interrupt aborts the compaction). It drains
     // when the compaction settles (drainQueuedAfterCompact) or at the

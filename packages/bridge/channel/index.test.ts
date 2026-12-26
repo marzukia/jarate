@@ -1209,6 +1209,78 @@ describe("extension handlers (A1/A2/A4)", () => {
     }
   });
 
+  test("idle drain keeps an older queued attachment ahead of a newer inbound (#419 FIFO)", async () => {
+    const old = inbound("old attachment", "old");
+    old.attachments = [
+      {
+        id: "a1",
+        filename: "old.txt",
+        contentType: "text/plain",
+        size: 1,
+        url: "https://attachments.test/old",
+      },
+    ];
+    const prevFetch = globalThis.fetch;
+    let releaseDownload!: () => void;
+    let markDownloadStarted!: () => void;
+    const downloadGate = new Promise<void>((r) => (releaseDownload = r));
+    const downloadStarted = new Promise<void>((r) => (markDownloadStarted = r));
+    let drainAttachment = false;
+    let attachmentFetches = 0;
+    globalThis.fetch = (async (url: any, init?: any) => {
+      if (String(url).includes("attachments.test/old")) {
+        attachmentFetches++;
+        if (drainAttachment) {
+          markDownloadStarted();
+          await downloadGate;
+        }
+      }
+      return prevFetch(url, init);
+    }) as any;
+    try {
+      // Queue the older attachment through the real inbound path while busy.
+      ctx.isIdle = () => false;
+      await handleInbound(pi, old, ctx);
+      clearAllInterrupts();
+      expect(midTurnQueues.get("ch1")?.[0].msg.messageId).toBe("old");
+
+      // The settled drain pops that entry, then pauses in its second fetch.
+      drainAttachment = true;
+      ctx.isIdle = () => true;
+      const firstSettle = handlers.agent_settled?.(
+        { type: "agent_settled" },
+        ctx,
+      );
+      await downloadStarted;
+
+      // A newer inbound arrives while the older entry has not committed yet.
+      await handleInbound(pi, inbound("new", "new"), ctx);
+      clearAllInterrupts();
+      releaseDownload();
+      await firstSettle;
+      for (let i = 0; i < 20 && sent.length < 2; i++)
+        await new Promise<void>((r) => setImmediate(r));
+
+      // The mocked pi does not emit another agent_end, so settle once more to
+      // release the newer entry if the first drain correctly queued it.
+      await handlers.agent_settled?.({ type: "agent_settled" }, ctx);
+      for (let i = 0; i < 20 && sent.length < 2; i++)
+        await new Promise<void>((r) => setImmediate(r));
+
+      const delivered = sent
+        .filter((s) => s.m?.customType === "channel-inbound")
+        .map((s) => s.m.details?.messageId);
+      expect(delivered).toEqual(["old", "new"]);
+      expect(delivered.filter((id) => id === "old")).toHaveLength(1);
+      expect(delivered.filter((id) => id === "new")).toHaveLength(1);
+      expect(attachmentFetches).toBe(2);
+    } finally {
+      releaseDownload();
+      clearAllInterrupts();
+      globalThis.fetch = prevFetch;
+    }
+  });
+
   test("multiple mid-turn inbounds re-wake in order (FIFO)", async () => {
     ctx.isIdle = () => false;
     await handleInbound(pi, inbound("first", "m1"), ctx);
