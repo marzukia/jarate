@@ -140,6 +140,7 @@ import {
   deleteQueuedInbound,
   drainRewakeSurvival,
   extractQueueSuffix,
+  hasQueuedInbound as hasQueued,
   midTurnQueues,
   popOldestQueuedInbound,
   queuedAcks,
@@ -667,10 +668,13 @@ export function drainIdleQueue(
   ctx: ExtensionContext,
   isIdle: () => boolean = () => ctx.isIdle(),
   onDelivered?: () => void,
+  repeat = false,
 ): Promise<void> {
   return drainQueuedInbound({
     isIdle,
     popOldest: popOldestQueuedInbound,
+    hasQueued,
+    repeat,
     deliver: async (queued) => {
       console.log(
         `[channel] idle drain: re-waking queued inbound (${queued.channelId})`,
@@ -3122,7 +3126,7 @@ export default function (pi: ExtensionAPI) {
       compactingChannels.size === 0 &&
       !isPiCompactInFlight()
     )
-      return drainIdleQueue(pi, ctx);
+      return drainIdleQueue(pi, ctx, undefined, undefined, true);
   });
 }
 
@@ -3582,19 +3586,16 @@ export async function handleInbound(
   const storeDir = resolveHandoffSettings(ctx.cwd).storeDir;
   recordInboundInstruction(ch.id, storeDir, msg);
 
-  // A run is in flight (streaming or has pending messages). Mid-turn inbounds
-  // are queued for a guaranteed re-wake at agent_end instead of steered into
-  // the in-flight run, which pi may swallow if the run ends first. forceDirect
-  // (the re-wake path) bypasses the gate so the message is never re-queued.
-  // jarate#396 (op order 2026-12-14): the hard stop - compact-in-progress
-  // OR the handover fresh window holds the inbound (queued, no new turn).
-  const hold = inboundHold(ch.id, storeDir, () => drainIdleQueue(pi, ctx));
+  // Queue mid-turn inbounds for a guaranteed re-wake instead of steering
+  // into a run that may end first; forceDirect bypasses this gate.
+  // jarate#396: compact-in-progress or a fresh handover window holds inbound.
+  const readHold = () =>
+    inboundHold(ch.id, storeDir, () => drainIdleQueue(pi, ctx));
   // #39: while held, EVERY plain message (attachments included) buffers in
   // the re-wake queue without starting a run — even while idle. The buffer
   // drains on /hold off. Held messages never arm the mid-run interrupt:
   // they wait their turn (an interrupt would jump the buffer line).
-  const held = isHeld(ch);
-  const hasQueued = () => (midTurnQueues.get(ch.id)?.length ?? 0) > 0;
+  const readHeld = () => isHeld(ch);
   // Returns true (caller should `return`) when the inbound was queued for a
   // re-wake. Ownership is unambiguous: a message is either sent to pi now or
   // queued for a re-wake — never both. `armInterrupt` false = ". queue"-
@@ -3606,7 +3607,10 @@ export async function handleInbound(
     armInterrupt = true,
   ): boolean => {
     // Attachments await before this gate. Re-read every admission input,
-    // including queued work left by a drain that finished during the await.
+    // including channel holds and queued work left by a drain that finished
+    // during the await.
+    const held = readHeld();
+    const hold = readHold();
     if (!shouldQueueForRewake(held, forceDirect, hold, ctx, hasQueued))
       return false;
     // While compacting the message waits the line WITHOUT arming the

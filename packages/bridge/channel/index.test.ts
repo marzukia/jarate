@@ -15,6 +15,7 @@ import { FRAME_COL_MAX } from "./frame";
 import extension, {
   autoCompactByToken,
   bashToolEssential,
+  beginCompacting,
   buildRepliedMessageBlock,
   CHANNEL_MSG_TYPE,
   chunkText,
@@ -61,6 +62,7 @@ import {
 } from "./pi-compact-guard";
 import {
   clearQueuedInbound,
+  hasQueuedInbound,
   midTurnQueues,
   queuedAcks,
   queueMidTurnInbound,
@@ -1473,6 +1475,28 @@ describe("extension handlers (A1/A2/A4)", () => {
     }
   });
 
+  test("agent_settled drains behind an immediate command (#419)", async () => {
+    const ch = loadChannelConfig(tmp)[0]!;
+    ctx.isIdle = () => true;
+    beginCompacting(pi, ch, ctx, { label: "compacting" });
+    await handleInbound(pi, inbound("/verbose", "command"), ctx);
+    await handleInbound(pi, inbound("new", "new"), ctx);
+    expect(
+      midTurnQueues.get("ch1")?.map((entry) => entry.msg.messageId),
+    ).toEqual(["command", "new"]);
+
+    clearAllCompacting();
+    await handlers.agent_settled?.({ type: "agent_settled" }, ctx);
+    for (let i = 0; i < 20; i++)
+      await new Promise<void>((r) => setImmediate(r));
+
+    const delivered = sent
+      .filter((s) => s.m?.customType === "channel-inbound")
+      .map((s) => s.m.details?.messageId);
+    expect(delivered).toEqual(["new"]);
+    expect(midTurnQueues.has("ch1")).toBe(false);
+  });
+
   test("multiple mid-turn inbounds re-wake in order (FIFO)", async () => {
     ctx.isIdle = () => false;
     await handleInbound(pi, inbound("first", "m1"), ctx);
@@ -2560,6 +2584,46 @@ describe("extension handlers (A1/A2/A4)", () => {
       pendingInterrupts.clear();
       queuedAcks.clear();
       jest.useRealTimers();
+    });
+
+    test("idle admission keeps cross-channel queued inbound FIFO (#419)", async () => {
+      const ch1 = loadChannelConfig(tmp).find((c) => c.id === "ch1")!;
+      idle = true;
+      beginCompacting(pi, ch1, ctx, { label: "compacting" });
+      await handleInbound(pi, inboundCh("/verbose", "old-command"), ctx);
+      await handleInbound(pi, inboundCh("middle", "middle"), ctx);
+      clearAllCompacting();
+      const queued = midTurnQueues.get("ch1")!;
+      queued[0].queuedAt = 0;
+      queued[1].queuedAt = 1;
+
+      // agent_end deliberately pops only the immediate command. The older
+      // middle entry remains and must also gate admission on ch2.
+      await handlers.agent_end({ messages: [] }, ctx);
+      expect(
+        midTurnQueues.get("ch1")?.map((entry) => entry.msg.messageId),
+      ).toEqual(["middle"]);
+      heldChannels.add("ch1");
+      expect(hasQueuedInbound()).toBe(false);
+      heldChannels.delete("ch1");
+      expect(hasQueuedInbound()).toBe(true);
+
+      await handleInbound(pi, inboundCh("new", "new", "ch2"), ctx);
+      expect(
+        midTurnQueues.get("ch2")?.map((entry) => entry.msg.messageId),
+      ).toEqual(["new"]);
+      expect(
+        sent.filter((s) => s.m?.customType === "channel-inbound"),
+      ).toHaveLength(0);
+
+      await handlers.agent_end({ messages: [] }, ctx);
+      await handlers.agent_end({ messages: [] }, ctx);
+      const delivered = sent
+        .filter((s) => s.m?.customType === "channel-inbound")
+        .map((s) => s.m.details?.messageId);
+      expect(delivered).toEqual(["middle", "new"]);
+      expect(midTurnQueues.has("ch1")).toBe(false);
+      expect(midTurnQueues.has("ch2")).toBe(false);
     });
 
     test("/stop in the deferral window re-wakes the cross-channel queued entry (cancel-branch kick)", async () => {

@@ -9,6 +9,10 @@ export interface IdleDrainDeps<T> {
   isIdle: () => boolean;
   popOldest: () => T | null;
   deliver: (entry: T) => void | Promise<void>;
+  /** Unheld queue non-empty predicate for the settled-drain repeat. */
+  hasQueued?: () => boolean;
+  /** Repeat while live idle state and the unheld queue remain non-empty. */
+  repeat?: boolean;
 }
 
 let inFlight = false;
@@ -46,17 +50,26 @@ export function shouldQueueForRewake(
   );
 }
 
-/** Pop and deliver at most one entry. All drain owners share this guard so
- *  a second settle cannot pop ahead of an entry still being prepared. */
+/** Pop and deliver at most one entry per invocation. All drain owners share
+ *  this guard so a second settle cannot pop ahead of an entry still being
+ *  prepared. Settled drains opt into repeating while live idle state and an
+ *  unheld queue remain non-empty; agent_end keeps the one-entry override. */
 export async function drainQueuedInbound<T>(
   deps: IdleDrainDeps<T>,
 ): Promise<void> {
   if (inFlight || !deps.isIdle()) return;
   inFlight = true;
+  let delivered = false;
   try {
     const entry = deps.popOldest();
-    if (entry) await deps.deliver(entry);
+    if (entry) {
+      delivered = true;
+      await deps.deliver(entry);
+    }
   } finally {
     inFlight = false;
   }
+  if (!delivered || !deps.repeat || !deps.isIdle() || !deps.hasQueued?.())
+    return;
+  await drainQueuedInbound(deps);
 }
