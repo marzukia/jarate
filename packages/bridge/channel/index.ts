@@ -92,6 +92,7 @@ import {
   runSessionStartAskCheck,
   shouldHandoff,
 } from "./handover";
+import { drainQueuedInbound, shouldQueueForRewake } from "./idle-drain";
 import {
   armInbox,
   consumeRecordedByRef,
@@ -139,6 +140,7 @@ import {
   deleteQueuedInbound,
   drainRewakeSurvival,
   extractQueueSuffix,
+  hasQueuedInbound as hasQueued,
   midTurnQueues,
   popOldestQueuedInbound,
   queuedAcks,
@@ -658,20 +660,29 @@ export function beginCompacting(
   console.log(`[op:${label}] window open for ${ch.id}`);
 }
 
-/** Deliver ONE queued inbound that was waiting out a compaction (same
- *  re-wake as the agent_end path). No-op when a run is already active:
- *  that run's agent_end drains the rest. */
-export function drainQueuedAfterCompact(
+/** Deliver ONE queued inbound through the shared idle-drain guard. The
+ *  optional predicate lets agent_end hand off before pi clears its public
+ *  idle flag; every other owner uses the context's idle state. */
+export function drainIdleQueue(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
-): void {
-  if (!ctx.isIdle()) return;
-  const queued = popOldestQueuedInbound();
-  if (!queued) return;
-  console.log(
-    `[channel] compaction settled: re-waking queued inbound (${queued.channelId})`,
-  );
-  handleInbound(pi, queued.msg, ctx, true).catch((e) => {
+  isIdle: () => boolean = () => ctx.isIdle(),
+  onDelivered?: () => void,
+  repeat = false,
+): Promise<void> {
+  return drainQueuedInbound({
+    isIdle,
+    popOldest: popOldestQueuedInbound,
+    hasQueued,
+    repeat,
+    deliver: async (queued) => {
+      console.log(
+        `[channel] idle drain: re-waking queued inbound (${queued.channelId})`,
+      );
+      await handleInbound(pi, queued.msg, ctx, true);
+      onDelivered?.();
+    },
+  }).catch((e) => {
     console.error(
       "[channel] post-compact re-wake failed:",
       sanitizeUnknownValue(e),
@@ -795,7 +806,7 @@ export async function runMidRunInterrupt(
       // dropped, no run exists to re-wake the deferred entries. Kick the
       // oldest one when idle (no-op while a run is active — its
       // agent_end owns delivery; the compaction-drain path covers
-      // compaction-abort, drainQueuedAfterCompact).
+      // compaction-abort, drainIdleQueue).
       // #124: the one-shot isIdle() check raced the agent_end handler
       // window — pi clears the run flag only AFTER the awaited agent_end
       // handler resolves (_emitAgentSettled), and /stop can land inside
@@ -812,16 +823,7 @@ export async function runMidRunInterrupt(
           await new Promise((r) => setTimeout(r, 25));
         }
       }
-      if (ctx.isIdle()) {
-        const queued = popOldestQueuedInbound();
-        if (queued)
-          handleInbound(pi, queued.msg, ctx, true).catch((e) => {
-            console.error(
-              "[channel] cancel re-wake failed:",
-              sanitizeUnknownValue(e),
-            );
-          });
-      }
+      void drainIdleQueue(pi, ctx);
       return;
     }
     if (!ctx.isIdle()) {
@@ -1791,7 +1793,7 @@ export default function (pi: ExtensionAPI) {
             // The kick bypasses seenDrop; mark the id so a rewound-cursor
             // replay cannot deliver it a second time.
             markSeenDirectDelivery(queued.channelId, queued.msg.messageId);
-            handleInbound(pi, queued.msg, ctx, true).catch((e) =>
+            return handleInbound(pi, queued.msg, ctx, true).catch((e) =>
               console.error(
                 "[channel] wake-fail direct delivery failed:",
                 sanitizeUnknownValue(e),
@@ -2733,7 +2735,7 @@ export default function (pi: ExtensionAPI) {
     if (beforeFlush && (await beforeFlush())) return;
     const started = await flushPendingCompact(ctx);
     if (started) return;
-    setTimeout(() => drainQueuedAfterCompact(pi, ctx), 0);
+    setTimeout(() => drainIdleQueue(pi, ctx), 0);
   };
   pi.on("session_compact", (_event, ctx) => {
     clearCompactAttempt();
@@ -2969,18 +2971,16 @@ export default function (pi: ExtensionAPI) {
           `[channel] re-wake deferred: interrupt in flight (${[...interruptingChannels].join(", ")})`,
         );
       } else {
-        const queued = popOldestQueuedInbound();
-        if (queued) {
-          console.log(
-            `[channel] re-wake: starting run for queued mid-turn inbound (${queued.channelId})`,
-          );
-          try {
-            await handleInbound(pi, queued.msg, ctx, true);
+        // agent_end runs before pi clears its public idle flag. The shared
+        // drain still serializes the handoff and guards newer inbounds.
+        await drainIdleQueue(
+          pi,
+          ctx,
+          () => true,
+          () => {
             rewakeStarted = true;
-          } catch (e) {
-            console.error("[channel] re-wake failed:", sanitizeUnknownValue(e));
-          }
-        }
+          },
+        );
       }
 
       if (!ch) return;
@@ -3119,6 +3119,14 @@ export default function (pi: ExtensionAPI) {
   // guards (isCompacting, fresh window) make a double-fire safe.
   pi.on("agent_settled", (_event, ctx) => {
     autoCompactByToken(pi, ctx);
+    if (
+      ctx.isIdle() &&
+      !ctx.hasPendingMessages?.() &&
+      interruptingChannels.size === 0 &&
+      compactingChannels.size === 0 &&
+      !isPiCompactInFlight()
+    )
+      return drainIdleQueue(pi, ctx, undefined, undefined, true);
   });
 }
 
@@ -3578,22 +3586,16 @@ export async function handleInbound(
   const storeDir = resolveHandoffSettings(ctx.cwd).storeDir;
   recordInboundInstruction(ch.id, storeDir, msg);
 
-  // A run is in flight (streaming or has pending messages). Mid-turn inbounds
-  // are queued for a guaranteed re-wake at agent_end instead of steered into
-  // the in-flight run, which pi may swallow if the run ends first. forceDirect
-  // (the re-wake path) bypasses the gate so the message is never re-queued.
-  // jarate#396 (op order 2026-12-14): the hard stop - compact-in-progress
-  // OR the handover fresh window holds the inbound (queued, no new turn).
-  const hold = inboundHold(ch.id, storeDir, () =>
-    drainQueuedAfterCompact(pi, ctx),
-  );
-  const runActive =
-    !forceDirect && (!ctx.isIdle() || ctx.hasPendingMessages?.() || hold);
+  // Queue mid-turn inbounds for a guaranteed re-wake instead of steering
+  // into a run that may end first; forceDirect bypasses this gate.
+  // jarate#396: compact-in-progress or a fresh handover window holds inbound.
+  const readHold = () =>
+    inboundHold(ch.id, storeDir, () => drainIdleQueue(pi, ctx));
   // #39: while held, EVERY plain message (attachments included) buffers in
   // the re-wake queue without starting a run — even while idle. The buffer
   // drains on /hold off. Held messages never arm the mid-run interrupt:
   // they wait their turn (an interrupt would jump the buffer line).
-  const held = isHeld(ch);
+  const readHeld = () => isHeld(ch);
   // Returns true (caller should `return`) when the inbound was queued for a
   // re-wake. Ownership is unambiguous: a message is either sent to pi now or
   // queued for a re-wake — never both. `armInterrupt` false = ". queue"-
@@ -3604,10 +3606,16 @@ export async function handleInbound(
     display: string,
     armInterrupt = true,
   ): boolean => {
-    if (!held && !runActive) return false;
+    // Attachments await before this gate. Re-read every admission input,
+    // including channel holds and queued work left by a drain that finished
+    // during the await.
+    const held = readHeld();
+    const hold = readHold();
+    if (!shouldQueueForRewake(held, forceDirect, hold, ctx, hasQueued))
+      return false;
     // While compacting the message waits the line WITHOUT arming the
     // mid-run interrupt (an interrupt aborts the compaction). It drains
-    // when the compaction settles (drainQueuedAfterCompact) or at the
+    // when the compaction settles (drainIdleQueue) or at the
     // next agent_end.
     // Compaction is session-wide (one shared pi session): an interrupt
     // from ANY channel calls ctx.abort(), which aborts the in-flight

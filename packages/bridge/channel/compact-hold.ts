@@ -13,7 +13,7 @@
  *
  * Release (the existing at-least-once delivery, in order):
  *   - a compaction hold drains when the compaction settles
- *     (drainQueuedAfterCompact, deferred one macrotask) or at the next
+ *     (drainIdleQueue, deferred one macrotask) or at the next
  *     agent_end;
  *   - a handoff restart moves the live file aside and respawns; the
  *     queued entries are mirrored into the per-channel state file
@@ -71,7 +71,7 @@ const freshDrainTimers = new Map<string, ReturnType<typeof setTimeout>>();
  *  hold is the fresh window and pi is idle, the queue has no other
  *  release - the window expiry is it. One timer per channel (re-arming
  *  replaces the earlier); the drain callback is invoked on the expiry
- *  (drainQueuedAfterCompact no-ops when a run is active then). Never
+ *  (drainIdleQueue no-ops when a run is active then). Never
  *  throws: a stale ctx in the callback logs, it does not escape. */
 export function armFreshWindowDrain(
   chId: string,

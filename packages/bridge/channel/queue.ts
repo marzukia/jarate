@@ -218,6 +218,16 @@ export function queueMidTurnInbound(
 
 // ─── Re-wake FIFO ────────────────────────────────────────────────────────
 
+/** Whether any unheld channel has a queued inbound. Admission uses the same
+ *  global, held-channel-aware view as popOldestQueuedInbound. */
+export function hasQueuedInbound(): boolean {
+  ensureRuntimeStateLoaded();
+  for (const [channelId, q] of midTurnQueues) {
+    if (!heldChannels.has(channelId) && q.length > 0) return true;
+  }
+  return false;
+}
+
 /** Pop the globally oldest queued inbound across all channels (FIFO).
  *  Held channels (#39) are skipped: their buffer drains on /hold off,
  *  not at agent_end. (The #231 P3 in-turn-consumed marker drop is gone

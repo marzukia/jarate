@@ -37,7 +37,7 @@ import {
   type CompactingEntry,
   clearCompacting,
   compactingChannels,
-  drainQueuedAfterCompact,
+  drainIdleQueue,
   handoffRestartArmed,
   lastActiveChannel,
   type OpLabel,
@@ -427,7 +427,7 @@ function armRestartWatchdog(
     );
     clearOpMarker(ctx); // the respawn that would settle it never came
     clearCompacting(ch.id); // also drops the pending op-shutdown timer
-    drainQueuedAfterCompact(pi, ctx);
+    drainIdleQueue(pi, ctx);
     const line = machine(`restart failed - check unit ${unit}`);
     if (ch.type === "discord") sendDiscordMessage(ch, line).catch(() => {});
     // F7 (design v2, PR2): a swallowed restart leaves THIS process alive
@@ -760,7 +760,7 @@ export function compactWindowStuckRecover(
 ): void {
   settleCompactTick(ch.id, machine("compact stalled"));
   clearCompacting(ch.id, true);
-  drainQueuedAfterCompact(pi, ctx);
+  drainIdleQueue(pi, ctx);
   if (label === "compacting") {
     console.error(
       `[op:compacting] STUCK: ${ch.id} window open ${COMPACT_FALLBACK_MS / 60000} min with no completion event; closing and re-running the restart gate (settle never arrived)`,
