@@ -3127,6 +3127,32 @@ export default function (pi: ExtensionAPI) {
       !isPiCompactInFlight()
     )
       return drainIdleQueue(pi, ctx, undefined, undefined, true);
+    // #419/#410 orphan class: when the settle gates above skip a drain
+    // (not idle, pending messages, compacting, or an interrupt in flight),
+    // arm a single bounded re-check. pi's _emitAgentSettled awaits the
+    // awaited agent_end handler (including its awaited re-wake delivery),
+    // so the 50ms timer outlives a slow delivery; the re-check runs the
+    // same gates against the LIVE state and drains once. The guards make
+    // a double-fire safe (drainIdleQueue's shared inFlight guard); a
+    // skipped drain no longer orphans a queued entry until the next
+    // agent_end.
+    setTimeout(() => {
+      try {
+        if (
+          ctx.isIdle() &&
+          !ctx.hasPendingMessages?.() &&
+          interruptingChannels.size === 0 &&
+          compactingChannels.size === 0 &&
+          !isPiCompactInFlight()
+        )
+          void drainIdleQueue(pi, ctx, undefined, undefined, true);
+      } catch (e) {
+        console.error(
+          "[channel] settled drain re-check failed:",
+          sanitizeUnknownValue(e),
+        );
+      }
+    }, 50);
   });
 }
 
