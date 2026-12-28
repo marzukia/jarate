@@ -1170,7 +1170,12 @@ describe("restart-queue survival (#180): incident-shape e2e", () => {
     clearDiscordStatesForTest();
     const p2 = mkProcess();
     const ctx2 = mkCtx(true);
+    const recheckCbs = (ctx2 as any)._recheckCbs ?? [];
     await p2.handlers.session_start?.({ reason: "reload" }, ctx2);
+    // #419/#410: flush the re-check cbs armed by the reload's settled
+    // re-fire BEFORE the 50ms wait (the mock's setTimeout captures the
+    // 50ms cbs; a stale-ctx re-check must not delay the cleanup).
+    for (const cb of recheckCbs) cb();
     await new Promise((r) => setTimeout(r, 50));
     // the /new-dropped queue must not resurrect on the next real restart
     expect(loadRewakeQueue(rewakeDir(), "ch1").pending).toEqual([]);

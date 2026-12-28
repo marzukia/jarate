@@ -5,7 +5,7 @@
   "packages/bridge/channel/handover.test.ts": 2443,
   "packages/bridge/channel/handover.ts": 1409,
   "packages/bridge/channel/index.test.ts": 4327,
-  "packages/bridge/channel/index.ts": 3815,
+  "packages/bridge/channel/index.ts": 3841,
   "packages/bridge/channel/undo.ts": 1090,
   "packages/bridge/channel/commands.ts": 1257
 }
