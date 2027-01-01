@@ -172,20 +172,51 @@ function dropFraming(s: string): string {
 // NAME_PASSWORD=x, X_TOKEN="x y", DB_SECRET='x'. The censor's own rule needs
 // the bare word (`password=`). The part before the word is not matched, so a
 // long run of letters costs nothing.
-const ASSIGNED_RE =
-  /((?:PASSWORD|PASSWD|PASSPHRASE|_PASS|_PWD|TOKEN|SECRET|CREDENTIALS?|(?:API|ACCESS|SECRET|PRIVATE|AUTH|ENCRYPTION)_?KEY)(?:_?\d+)?)([ \t]*=(?!=)[ \t]*)(?:\\"(?:(?!\\")[^\n])*\\"|"(?:[^"\\]|\\[\s\S])*"|'[^']*'|["'][^\n]*|\$\([^)\n]*\)|\S+)/gi;
+const SECRET_NAME =
+  /((?:PASSWORD|PASSWD|PASSPHRASE|_PASS|_PWD|TOKEN|SECRET|CREDENTIALS?|(?:API|ACCESS|SECRET|PRIVATE|AUTH|ENCRYPTION)_?KEY)(?:_?\d+)?)/
+    .source;
+/** In a URL the value ends at the next parameter. */
+const URL_PARAM_RE = new RegExp(
+  `(?<=[?&][\\w.-]{0,64})${SECRET_NAME}(=)[^\\s&#"']+`,
+  "gi",
+);
+/** $(command), $OTHER and ${OTHER} name a secret, they do not show it. */
+const REFERENCE =
+  /(?:\\?")?\$\(|\$(?:[A-Za-z_]\w*|\{\w+\})(?=[\s;&|)"'\\]|$)|(?<q>\\?")\$(?:[A-Za-z_]\w*|\{\w+\})\k<q>/
+    .source;
+/** A value never goes past its line, also when its quote is not closed. */
+const ASSIGNED_RE = new RegExp(
+  `${SECRET_NAME}([ \\t]*=(?!=)[ \\t]*)(?!\\[REDACTED|${REFERENCE})${
+    /(?:\\"(?:(?!\\")[^\n])*\\"|"(?:[^"\\\n]|\\.)*"|'[^'\n]*'|["'][^\n]*|\S+)/
+      .source
+  }`,
+  "gi",
+);
 
 /** The egress censor plus values assigned to a secret-looking name. For text
  *  the handover doc did not hold before: commands and carried messages. */
 export const maskSecrets = (s: string): string =>
-  censor(s).replace(ASSIGNED_RE, "$1$2[REDACTED:kv]");
+  // Line by line first: the censor's rule for `password="` runs to the next
+  // quote, even lines further down. Registered secrets go before the mask,
+  // which could cut one in two.
+  censor(
+    s
+      .split("\n")
+      .map((line) => censor(line))
+      .join("\n")
+      .replace(URL_PARAM_RE, "$1$2[REDACTED:kv]")
+      .replace(ASSIGNED_RE, "$1$2[REDACTED:kv]"),
+  );
 
 /** A tool call as `name: input`. The input can hold a token the chat never
  *  showed, so it goes through the same censor as a posted tool line. */
 function callText(b: { name?: unknown; arguments?: unknown }): string {
   const a = (b.arguments ?? {}) as Record<string, unknown>;
   const input = typeof a.command === "string" ? a.command : JSON.stringify(a);
-  const text = maskSecrets(`${String(b.name ?? "tool")}: ${input}`);
+  // a whole file can be in there; what is cut here is far behind CALL_CAP
+  const text = maskSecrets(
+    `${String(b.name ?? "tool")}: ${input.slice(0, CALL_CAP * 50)}`,
+  );
   return text.length > CALL_CAP ? `${text.slice(0, CALL_CAP)}…` : text;
 }
 

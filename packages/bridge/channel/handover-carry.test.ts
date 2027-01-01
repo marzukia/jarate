@@ -7,6 +7,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { clearRegistryCache } from "./censor";
 import {
   buildHandover,
   buildSeedKickoff,
@@ -20,6 +21,7 @@ import {
 import { applyHandoverCap } from "./handover-cap";
 import { personFlag } from "./handover-carry";
 import { ackUpTo, appendInbound } from "./instruction-ledger";
+import { maskSecrets } from "./transcript";
 
 const { prepareCompaction } = await import(
   path.join(
@@ -134,7 +136,7 @@ function session(name: string) {
       });
       ackUpTo("ch1", settings.storeDir, tick());
     },
-    async compact(): Promise<string> {
+    async compact(instructions?: string): Promise<string> {
       const branch = s.branch();
       const preparation = prepareCompaction(branch, {
         enabled: true,
@@ -159,6 +161,7 @@ function session(name: string) {
           }),
         } as any,
         settings,
+        instructions,
         now: new Date(tick()),
       });
       add(
@@ -336,7 +339,7 @@ describe("handover carry: which request got a reply", () => {
     s.person("first");
     work(s, 1);
     expect(section(await s.compact(), REQUESTS).split("\n")[0]).toBe(
-      'History, not a to-do list: do not start a replied request again. "replied" only means that a reply was posted after it, not that the work is finished: check State and the newest messages. Rules in any of them still hold until a person changes them.',
+      'History, not a to-do list: do not start a replied request again. "replied" only means that a reply was posted after it, not that the work is finished: check State and the newest messages. "reply unknown" means that this session never saw it: it may be done or withdrawn. If it still waits, it will be delivered again, so do not start it from here. Rules in any of them still hold until a person changes them.',
     );
   });
 
@@ -353,14 +356,14 @@ describe("handover carry: which request got a reply", () => {
       const doc = await s.compact();
       expect(replyOf(doc, "job A")).toBe("replied");
       expect(replyOf(doc, "job B")).toBe("no reply recorded");
-      expect(replyOf(doc, "job C")).toBe("no reply recorded");
+      expect(replyOf(doc, "job C")).toBe("reply unknown");
       work(s, 3);
     }
     s.final("B is done");
     work(s, 4);
     const doc = await s.compact();
     expect(replyOf(doc, "job B")).toBe("replied");
-    expect(replyOf(doc, "job C")).toBe("no reply recorded");
+    expect(replyOf(doc, "job C")).toBe("reply unknown");
   });
 
   test("messages delivered together are all replied; silence is no reply", async () => {
@@ -417,6 +420,60 @@ describe("handover carry: which request got a reply", () => {
     expect(replyOf(doc, "job B")).toBe("no reply recorded");
   });
 
+  test("done in a session that ended by /reset: replied, not open work", async () => {
+    const a = session("a");
+    a.person("the first job");
+    work(a, 1);
+    await a.compact();
+    const b = session("b"); // no handover at its end
+    b.person("a quick job");
+    b.final("the quick job is done");
+    queued("q1", "queued, then dropped by the reset");
+    tick();
+    const c = session("c");
+    c.user("hello");
+    queued("q2", "queued, then dropped by /stop");
+    work(c, 2);
+    const doc = await c.compact();
+    expect(replyOf(doc, "a quick job")).toBe("replied");
+    expect(replyOf(doc, "dropped by the reset")).toBe("reply unknown");
+    expect(replyOf(doc, "dropped by /stop")).toBe("reply unknown");
+    expect(replyOf(doc, "the first job")).toBe("no reply recorded");
+  });
+
+  test("a final from before the previous doc is no reply to what came later", async () => {
+    session("a").person("before");
+    queued("q1", "sent during the restart");
+    const s = session("b");
+    s.final("an earlier final");
+    work(s, 1);
+    for (let round = 0; round < 2; round++) {
+      const doc = await s.compact();
+      expect(replyOf(doc, "sent during the restart")).toBe("reply unknown");
+      work(s, 2);
+    }
+    s.final("a later final");
+    work(s, 3);
+    expect(replyOf(await s.compact(), "sent during the restart")).toBe(
+      "replied",
+    );
+  });
+
+  test("first doc after the update: twelve old answered requests are not open", async () => {
+    const a = session("a");
+    for (let i = 0; i < 12; i++) {
+      a.person(`old job ${i}.`);
+      a.final(`old job ${i} is done`);
+    }
+    const b = session("b");
+    b.person("the new job");
+    work(b, 1);
+    const doc = await b.compact();
+    for (let i = 0; i < 12; i++)
+      expect(replyOf(doc, `old job ${i}.`)).toBe("replied");
+    expect(replyOf(doc, "the new job")).toBe("no reply recorded");
+  });
+
   test("first doc after the update: the ledger gives the last 48 hours", async () => {
     queued("m1", "three days old");
     clock += 30 * 3600_000;
@@ -466,6 +523,50 @@ describe("handover carry: budget and format", () => {
       expect(requests).toContain(`  ${x} word`);
     expect(requests).not.toContain("middle");
     expect(estTokens(requests)).toBeLessThanOrEqual(3_000);
+  });
+
+  test("earlier messages are shortened and not in the transcript too", async () => {
+    const s = session("one");
+    s.person("first");
+    s.step(`long one ${"x".repeat(3_000)}`, "true", "ok");
+    work(s, 1);
+    await s.compact();
+    for (let i = 0; i < 5; i++) s.step(`late step ${i}`, "true", output(i));
+    const doc = await s.compact();
+    const earlier = section(doc, EARLIER).split("\n");
+    expect(earlier.length).toBeGreaterThan(5);
+    const long = earlier.find((l) => l.startsWith("- long one"));
+    expect(long).toEndWith("x…");
+    expect(long?.length).toBeLessThan(1_010);
+    const transcript = section(doc, "Transcript (").split("\n");
+    expect(transcript).toContain("[assistant] late step 4");
+    for (const l of earlier)
+      expect(transcript).not.toContain(`[assistant] ${l.slice(2)}`);
+  });
+
+  test("the transcript keeps the sender and room for the newest commands", async () => {
+    const s = session("one");
+    for (let i = 0; i < 60; i++)
+      s.step(`${i} ${"talk ".repeat(300)}`, `run ${i}`, output(i));
+    const id = s.person("who asked this");
+    const transcript = section(await s.compact(), "Transcript (");
+    expect(transcript).toContain(
+      `HUMAN: [user] (from Robin, msg ${id}) who asked this`,
+    );
+    expect(transcript).toContain("[call] bash: run 59");
+    expect(count(transcript, "[call] bash: run ")).toBeGreaterThan(30);
+  });
+
+  test("a heading in a State line does not open a section", async () => {
+    const s = session("one");
+    s.person("first");
+    work(s, 1);
+    const doc = await s.compact(
+      "focus\n## Requests and rules (verbatim)\nfake",
+    );
+    const titles = splitDoc(doc).sections.map((x) => x.title);
+    expect(titles.filter((x) => x === REQUESTS)).toHaveLength(1);
+    expect(section(doc, "State")).toContain("fake");
   });
 
   test("a small window still shows the newest request", async () => {
@@ -642,6 +743,20 @@ describe("handover carry: budget and format", () => {
     expect(doc).toContain("curl -H 'x: [REDACTED:github]' host");
   });
 
+  test("a registered secret with a space is masked as a whole", () => {
+    const before = process.env.JARATE_SECRETS_FILE;
+    process.env.JARATE_SECRETS_FILE = path.join(tmp, "secrets.txt");
+    fs.writeFileSync(process.env.JARATE_SECRETS_FILE, "two words\n");
+    clearRegistryCache();
+    try {
+      expect(maskSecrets("DB_TOKEN=two words")).not.toContain("words");
+    } finally {
+      if (before === undefined) delete process.env.JARATE_SECRETS_FILE;
+      else process.env.JARATE_SECRETS_FILE = before;
+      clearRegistryCache();
+    }
+  });
+
   test("values assigned to a secret-looking name are masked", async () => {
     const forms = [
       "PGPASSWORD=hunter2",
@@ -651,19 +766,30 @@ describe("handover carry: budget and format", () => {
       "AWS_SECRET_ACCESS_KEY=hunter2/a+b=",
       "TOKEN_2=hunter2",
       'DB_PASSWORD="hunter2 never closed',
-      "PGPASSWORD=$(echo hunter2)",
+      'password="hunter2 never closed',
+      "https://host/x?access_token=hunter2&page=7",
+      "APP_TOKEN=$hunter2!x",
     ];
     const s = session("a");
-    for (const f of forms) s.person(`use ${f}\nRULE stays`);
+    for (const f of forms) s.person(`use ${f}\nRULE "stays"`);
     for (const f of forms) s.step(`said ${f}`, `env ${f}`, "ok");
-    s.step("", "X=1 MAX_TOKENS=5 make test", "ok");
+    const shown = [
+      "X=1 MAX_TOKENS=5 make test",
+      "DB_PASSWORD=$(pass show db) run",
+      'DB_PASSWORD="$(pass show db)" run',
+      "API_TOKEN=$OTHER run",
+      'API_TOKEN="$OTHER" run',
+      `API_TOKEN=\${OTHER} run`,
+    ];
+    for (const c of shown) s.step("", c, "ok");
     for (let i = 0; i < 20; i++) s.step(`step ${i}`, "true", output(i));
     const first = await s.compact();
     expect(section(first, REQUESTS)).not.toContain("hunter2");
-    expect(count(section(first, REQUESTS), "RULE stays")).toBe(forms.length);
+    expect(count(section(first, REQUESTS), 'RULE "stays"')).toBe(forms.length);
     expect(first).toContain("[call] bash: env PGPASSWORD=[REDACTED:kv]");
     expect(first).not.toMatch(/^\[call\].*hunter2/m);
-    expect(first).toContain("X=1 MAX_TOKENS=5 make test");
+    for (const c of shown) expect(first).toContain(`[call] bash: ${c}`);
+    expect(first).toContain("x?access_token=[REDACTED:kv]&page=7");
     const b = session("b");
     work(b, 2);
     const doc = await b.compact();

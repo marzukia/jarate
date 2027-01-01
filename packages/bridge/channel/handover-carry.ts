@@ -35,7 +35,7 @@ const EARLIER_TEXT_MAX = 1_000;
 const START_WINDOW_MS = 48 * 60 * 60 * 1000;
 
 const INTRO =
-  'History, not a to-do list: do not start a replied request again. "replied" only means that a reply was posted after it, not that the work is finished: check State and the newest messages. Rules in any of them still hold until a person changes them.';
+  'History, not a to-do list: do not start a replied request again. "replied" only means that a reply was posted after it, not that the work is finished: check State and the newest messages. "reply unknown" means that this session never saw it: it may be done or withdrawn. If it still waits, it will be delivered again, so do not start it from here. Rules in any of them still hold until a person changes them.';
 
 const bytes = (s: string): number => Buffer.byteLength(s, "utf8");
 
@@ -81,8 +81,8 @@ export function personFlag(m?: ChannelMessage): { person?: true } {
     : {};
 }
 
-/** "reply unknown": only the ledger knows the message and it is older than
- *  this session, so nothing here shows whether it got a reply. */
+/** "reply unknown": only the ledger knows the message. It may wait in the
+ *  queue, or be dropped by /stop, /reset or /undo. */
 type Reply = "replied" | "no reply recorded" | "reply unknown";
 
 interface Request {
@@ -235,9 +235,11 @@ export function renderRequests(input: RequestsInput): string {
           ts: e.ts,
           id: e.msgId,
           from: "a person",
+          // An ack from before this session: the session that got the message
+          // had ended (a /reset writes no doc). A later ack proves nothing.
           reply:
-            old.length || e.ts >= sessionStart
-              ? "no reply recorded"
+            e.ackedTs != null && e.ackedTs < sessionStart
+              ? "replied"
               : "reply unknown",
           cut: e.body.length >= INSTRUCTION_BODY_CAP,
           text: stripPromptFraming(e.body),
@@ -274,7 +276,7 @@ export function renderRequests(input: RequestsInput): string {
   const start = all.filter((r) => r.ts >= newest.ts - START_WINDOW_MS).at(-1);
   if (start) pins.add(start);
 
-  const budget = Math.floor(input.limit * REQUESTS_SHARE) - 900; // intro + marker
+  const budget = Math.floor(input.limit * REQUESTS_SHARE) - 1_100; // intro + marker
   let left = budget;
   const lines: string[] = [];
   let droppedOwn = 0;
