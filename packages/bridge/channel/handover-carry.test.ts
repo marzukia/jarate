@@ -468,6 +468,20 @@ describe("handover carry: budget and format", () => {
     expect(estTokens(requests)).toBeLessThanOrEqual(3_000);
   });
 
+  test("a small window still shows the newest request", async () => {
+    ctxWindow = 16_384;
+    const s = session("one");
+    for (const x of ["FIRST", "SECOND", "THIRD"])
+      s.person(`${x} ${"word ".repeat(200)}`);
+    s.final("the first ones are done");
+    for (const x of ["OPEN", "middle", "NEWEST"])
+      s.person(`${x} ${"word ".repeat(200)}`);
+    work(s, 1);
+    const requests = section(await s.compact(), REQUESTS);
+    for (const x of ["FIRST", "OPEN", "NEWEST"])
+      expect(requests).toContain(`  ${x} word`);
+  });
+
   test("the full text survives although the ledger only has the start", async () => {
     const text = `start ${"x".repeat(900)} the rule at the end`;
     session("a").person("before");
@@ -526,6 +540,8 @@ describe("handover carry: budget and format", () => {
       (s) => s.step("", "tail latest.md", `...\n${footer}`),
       (s) => s.step(`it ends like\n${footer}`, "true", "ok"),
     ];
+    // not on a line of its own: text, although nothing follows
+    expect(splitDoc(`# H\n\n## State\nsee ${footer}`).tags).toBe("");
     for (const [i, quote] of quotes.entries()) {
       const a = session(`a${i}`);
       a.person(`the job ${i}`);
