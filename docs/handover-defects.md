@@ -147,19 +147,32 @@ session and over a restart chain.
 | Only file tags came over from the previous doc. | `handover-carry.ts`: "Requests and rules (verbatim)" and "Earlier agent messages" are carried from doc to doc. |
 | The transcript kept the newest entries of any kind, so tool output filled it. Tool calls were not printed. | `transcript.ts`: words first, then `[call]` lines, then tool output cut at 1 250 characters. |
 | The size guard picked "Transcript tail" as the section to condense, reached its fixed point and never got to the transcript. | `handover-guard.ts`: a section that cannot shrink is skipped, and `fitDoc` cuts what is still too long. |
-| A quoted `## ` line or `<read-files>` tag was read as doc structure, which could make a section uncuttable. | Quoted lines are indented by a space; the footer is the last tag block only. |
+| A quoted `## ` line or `<read-files>` tag was read as doc structure, which could make a section uncuttable. | Quoted lines are indented by a space; the footer is the last tag block only, bare paths on their own lines, so a complete quoted one does not count. |
 
 "Requests and rules (verbatim)":
 
 - Holds only messages from people: the instruction ledger knows the id, or
   the session entry has the `person` mark (voice notes). Wakes, webhook
   posts, other agents, tool output and the boot seed never get in.
-- Has a quarter of the doc limit (3 000 tokens). Always kept: the oldest
-  request without an answer and the oldest of the last 48 hours. Then newest
-  first. A line counts what was left out and names the session files.
-- Each entry says `answered` or `no answer recorded`, from the ledger. The
-  section opens with the note that it is history: answered work is not done
-  again, rules still hold.
+- Has a quarter of the doc limit (3 000 tokens). Always kept, at most a third
+  of it each: the newest request, the oldest without a reply and the oldest of
+  the last 48 hours. Then newest first. A line counts what was left out and
+  names the session files.
+- Each entry says `replied` or `no reply recorded`, by its place in the
+  session: a posted final has to come after the message reached the agent.
+  The ledger's ack is not used, because any final acks every earlier message
+  by time, also one that still waits in the queue. A message only the ledger
+  knows is never `replied`. A carried one is, as soon as a later session
+  posts a final.
+- The section opens with the note that it is history: replied requests are not
+  started again, a reply does not prove that the work is finished, rules still
+  hold.
+- When the previous doc has no such section (the first handover after the
+  update), the ledger gives the requests of the last 48 hours, marked
+  `reply unknown`.
+- Here, in the earlier agent messages and in commands the egress censor runs,
+  plus a mask for values assigned to a secret-looking name (`DB_PASSWORD=`,
+  `X_TOKEN=`).
 - The size guard and the byte cap do not cut it.
 
 "Earlier agent messages" has a sixth of the limit, newest first, at most
