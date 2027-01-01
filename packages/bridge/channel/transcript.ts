@@ -169,12 +169,23 @@ function dropFraming(s: string): string {
     });
 }
 
+// NAME_PASSWORD=x, X_TOKEN="x y", DB_SECRET='x'. The censor's own rule needs
+// the bare word (`password=`). The part before the word is not matched, so a
+// long run of letters costs nothing.
+const ASSIGNED_RE =
+  /((?:PASSWORD|PASSWD|PASSPHRASE|_PASS|_PWD|TOKEN|SECRET|CREDENTIALS?|(?:API|ACCESS|SECRET|PRIVATE|AUTH|ENCRYPTION)_?KEY)(?:_?\d+)?)([ \t]*=(?!=)[ \t]*)(?:\\"(?:(?!\\")[^\n])*\\"|"(?:[^"\\]|\\[\s\S])*"|'[^']*'|["'][^\n]*|\$\([^)\n]*\)|\S+)/gi;
+
+/** The egress censor plus values assigned to a secret-looking name. For text
+ *  the handover doc did not hold before: commands and carried messages. */
+export const maskSecrets = (s: string): string =>
+  censor(s).replace(ASSIGNED_RE, "$1$2[REDACTED:kv]");
+
 /** A tool call as `name: input`. The input can hold a token the chat never
  *  showed, so it goes through the same censor as a posted tool line. */
 function callText(b: { name?: unknown; arguments?: unknown }): string {
   const a = (b.arguments ?? {}) as Record<string, unknown>;
   const input = typeof a.command === "string" ? a.command : JSON.stringify(a);
-  const text = censor(`${String(b.name ?? "tool")}: ${input}`);
+  const text = maskSecrets(`${String(b.name ?? "tool")}: ${input}`);
   return text.length > CALL_CAP ? `${text.slice(0, CALL_CAP)}…` : text;
 }
 
