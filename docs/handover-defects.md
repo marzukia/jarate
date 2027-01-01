@@ -158,21 +158,26 @@ session and over a restart chain.
   of it each: the newest request, the oldest without a reply and the oldest of
   the last 48 hours. Then newest first. A line counts what was left out and
   names the session files.
-- Each entry says `replied` or `no reply recorded`, by its place in the
-  session: a posted final has to come after the message reached the agent.
-  The ledger's ack is not used, because any final acks every earlier message
-  by time, also one that still waits in the queue. A message only the ledger
-  knows is never `replied`. A carried one is, as soon as a later session
-  posts a final.
+- A message that reached the agent in this session is `replied` when a posted
+  final comes after it, else `no reply recorded`. The ledger's ack is not used
+  for it, because any final acks every earlier message by time, also one that
+  still waits in the queue.
+- A message only the ledger knows is `replied` when the ack is older than this
+  session (the session that got it ended by `/reset`, which writes no doc).
+  Otherwise it is `reply unknown`: it waits in the queue, or `/stop`, `/reset`
+  or `/undo` dropped it.
+- A carried entry turns `replied` as soon as a final is posted after the
+  previous doc. That also holds for one that was never delivered. When it is
+  delivered later, its place in the session decides again.
 - The section opens with the note that it is history: replied requests are not
-  started again, a reply does not prove that the work is finished, rules still
-  hold.
+  started again, a reply does not prove that the work is finished, a message
+  with an unknown reply is not started from the doc, rules still hold.
 - When the previous doc has no such section (the first handover after the
-  update), the ledger gives the requests of the last 48 hours, marked
-  `reply unknown`.
+  update), the ledger gives the requests of the last 48 hours.
 - Here, in the earlier agent messages and in commands the egress censor runs,
   plus a mask for values assigned to a secret-looking name (`DB_PASSWORD=`,
-  `X_TOKEN=`).
+  `X_TOKEN=`). `$(command)`, `$OTHER` and `${OTHER}` stay readable. A masked
+  value ends at the end of its line, in a URL at `&`.
 - The size guard and the byte cap do not cut it.
 
 "Earlier agent messages" has a sixth of the limit, newest first, at most
