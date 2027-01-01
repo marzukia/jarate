@@ -71,10 +71,13 @@ Exact code paths (hall-monitor, `deploy/fleetwork/`):
   `HANDOFF_DEFAULTS.threshold` (0.8 of the TOTAL context window).
 - `buildHandover()` → `extractDeterministic()` (pure, no LLM: file tags
   cumulative + capped newest-first, refs/worktrees/links, last user asks,
-  todo board, dispatch state) → `serializeTranscript()` (kept tail first,
-  bounded, per-message cap 4 000, total cap 60 000) →
-  `renderDeterministic()` — **the LLM prose pass is already retired**; the
-  doc is transcript-first + deterministic sections. Written to
+  todo board, dispatch state) → `renderRequests()` + `renderEarlier()`
+  (`handover-carry.ts`: what people wrote, word for word, and the agent's
+  earlier messages, both carried over from the previous doc) →
+  `serializeTranscript()` (kept tail first; words before tool calls before
+  tool output; gets the room the other sections leave) →
+  `renderDeterministic()` — **the LLM prose pass is already retired**.
+  The doc stays under `handoff.sizeGuardTokens` (12 000). Written to
   `~/.jarate/handovers/<stamp>-<slug>.md` + `latest.md` pointer.
 - `buildSeedKickoff()` — the boot seed for the fresh session: digest +
   forced read of `latest.md`.

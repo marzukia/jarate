@@ -133,3 +133,36 @@ passes converge (nested shrink) and the guarded output is idempotent.
 Regression tests for all three, following the existing bridge test
 pattern (`discord.test.ts`, `handover.test.ts`, `restart-queue.test.ts`,
 `restart-wake.test.ts`).
+
+# The job was lost after the second compaction
+
+Measured on `f5cc9dde` with pi's own compaction code, 40 tool steps per
+round: the request and its rule were gone from the second doc on, a decision
+from step 4 was not even in the first one, no command was ever visible, and
+the doc had about 14 500 tokens at a limit of 12 000. Same result inside one
+session and over a restart chain.
+
+| Cause | Fix |
+| --- | --- |
+| Only file tags came over from the previous doc. | `handover-carry.ts`: "Requests and rules (verbatim)" and "Earlier agent messages" are carried from doc to doc. |
+| The transcript kept the newest entries of any kind, so tool output filled it. Tool calls were not printed. | `transcript.ts`: words first, then `[call]` lines, then tool output cut at 1 250 characters. |
+| The size guard picked "Transcript tail" as the section to condense, reached its fixed point and never got to the transcript. | `handover-guard.ts`: a section that cannot shrink is skipped, and `fitDoc` cuts what is still too long. |
+| A quoted `## ` line or `<read-files>` tag was read as doc structure, which could make a section uncuttable. | Quoted lines are indented by a space; the footer is the last tag block only. |
+
+"Requests and rules (verbatim)":
+
+- Holds only messages from people: the instruction ledger knows the id, or
+  the session entry has the `person` mark (voice notes). Wakes, webhook
+  posts, other agents, tool output and the boot seed never get in.
+- Has a quarter of the doc limit (3 000 tokens). Always kept: the oldest
+  request without an answer and the oldest of the last 48 hours. Then newest
+  first. A line counts what was left out and names the session files.
+- Each entry says `answered` or `no answer recorded`, from the ledger. The
+  section opens with the note that it is history: answered work is not done
+  again, rules still hold.
+- The size guard and the byte cap do not cut it.
+
+"Earlier agent messages" has a sixth of the limit, newest first, at most
+1 000 characters per message. Docs from before these sections parse as
+before; they carry no agent messages, because their transcript does not
+separate the agent's words from quoted tool output.
