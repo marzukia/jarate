@@ -15,11 +15,10 @@
  * next handover can read the section back.
  */
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
-import { censor } from "./censor";
 import { inboundSender, splitDoc, stripPromptFraming } from "./handover";
 import { INSTRUCTION_BODY_CAP, type LedgerEntry } from "./instruction-ledger";
-import { entryTs } from "./last-sent";
-import { parseTranscriptSaid } from "./transcript";
+import { entryTs, postedText } from "./last-sent";
+import { maskSecrets, parseTranscriptSaid } from "./transcript";
 import type { ChannelMessage } from "./types";
 
 export const REQUESTS_TITLE = "Requests and rules (verbatim)";
@@ -31,11 +30,12 @@ const REQUESTS_SHARE = 1 / 4;
 const EARLIER_SHARE = 1 / 6;
 /** Longest single message in "Earlier agent messages". */
 const EARLIER_TEXT_MAX = 1_000;
-/** The oldest request of this window is always kept (the job's start). */
+/** The oldest request of this window is always kept (the job's start). Also
+ *  how far back the ledger is read when no previous doc carries requests. */
 const START_WINDOW_MS = 48 * 60 * 60 * 1000;
 
 const INTRO =
-  "History, not a to-do list. Do not do an answered request again. Rules in any of them still hold until a person changes them.";
+  'History, not a to-do list: do not start a replied request again. "replied" only means that a reply was posted after it, not that the work is finished: check State and the newest messages. Rules in any of them still hold until a person changes them.';
 
 const bytes = (s: string): number => Buffer.byteLength(s, "utf8");
 
@@ -81,23 +81,27 @@ export function personFlag(m?: ChannelMessage): { person?: true } {
     : {};
 }
 
+/** "reply unknown": only the ledger knows the message and it is older than
+ *  this session, so nothing here shows whether it got a reply. */
+type Reply = "replied" | "no reply recorded" | "reply unknown";
+
 interface Request {
   ts: number;
   id: string;
   from: string;
-  answered: boolean;
+  reply: Reply;
   /** The text is only the start of the message. */
   cut: boolean;
   text: string;
 }
 
 const HEAD_RE =
-  /^\[(\S+) · msg (\S+) · from (.*?) · (answered|no answer recorded)( · cut)?\]$/;
+  /^\[(\S+) · msg (\S+) · from (.*?) · (replied|no reply recorded|reply unknown)( · cut)?\]$/;
 
 const requestHead = (r: Request): string =>
-  `- [${new Date(r.ts).toISOString()} · msg ${r.id} · from ${r.from} · ${
-    r.answered ? "answered" : "no answer recorded"
-  }${r.cut ? " · cut" : ""}]`;
+  `- [${new Date(r.ts).toISOString()} · msg ${r.id} · from ${r.from} · ${r.reply}${
+    r.cut ? " · cut" : ""
+  }]`;
 
 function priorRequests(body: string | null): Request[] {
   const out: Request[] = [];
@@ -109,7 +113,7 @@ function priorRequests(body: string | null): Request[] {
       ts,
       id: m[2],
       from: m[3],
-      answered: m[4] === "answered",
+      reply: m[4] as Reply,
       cut: m[5] != null,
       text: e.text.trim(),
     });
@@ -125,7 +129,6 @@ const CANCEL_NOTE_RE =
 function branchRequests(
   branch: SessionEntry[],
   ledger: Map<string, LedgerEntry>,
-  lastFinalTs: number | null,
 ): Request[] {
   const out: Request[] = [];
   for (const e of branch) {
@@ -142,19 +145,52 @@ function branchRequests(
     const body = typeof d.body === "string" ? d.body : (known?.body ?? "");
     const text = stripPromptFraming(body.replace(CANCEL_NOTE_RE, ""));
     if (!text) continue;
-    const ts = known?.ts ?? entryTs(e);
     out.push({
-      ts,
+      ts: known?.ts ?? entryTs(e),
       id,
-      from: (inboundSender(e) ?? "a person").replace(/[\]\s·]+/g, " ").trim(),
-      answered: known
-        ? known.ackedTs != null
-        : lastFinalTs != null && lastFinalTs > ts,
+      from: (inboundSender(e) ?? "a person")
+        .replace(/[\]\s·]+/g, " ")
+        .trim()
+        .slice(0, 80),
+      reply: "no reply recorded",
       cut: false,
       text,
     });
   }
   return out;
+}
+
+/** Who got a reply, by place in the branch. The ledger's ack cannot tell: any
+ *  final acks every earlier message by time, also one that still waits in the
+ *  queue. A queued message gets its place when the agent receives it. */
+function replyState(
+  branch: SessionEntry[],
+  sameSession: boolean,
+): { of: (id: string) => Reply | null; sincePriorDoc: boolean } {
+  const place = new Map<string, number>();
+  let lastReply = -1;
+  let priorDocAt = -1;
+  branch.forEach((e, i) => {
+    if (postedText(e) != null) lastReply = i;
+    else if (e.type === "compaction" && sameSession) priorDocAt = i;
+    else if (
+      e.type === "custom_message" &&
+      e.customType === "channel-inbound"
+    ) {
+      const d = (e.details ?? {}) as Record<string, unknown>;
+      const ids = Array.isArray(d.messageIds) ? d.messageIds : [];
+      for (const id of [d.messageId, ...ids])
+        if (typeof id === "string") place.set(id, i);
+    }
+  });
+  return {
+    of: (id) => {
+      const at = place.get(id);
+      if (at == null) return null;
+      return lastReply > at ? "replied" : "no reply recorded";
+    },
+    sincePriorDoc: lastReply > priorDocAt,
+  };
 }
 
 export interface RequestsInput {
@@ -164,27 +200,33 @@ export interface RequestsInput {
   priorDoc: string | null;
   sessionId: string;
   sessionFile: string | null;
-  /** ts of the last final assistant message, null when none. */
-  lastFinalTs: number | null;
+  /** ms epoch of this handover. */
+  now: number;
   /** The doc's size limit. */
   limit: number;
 }
 
-/** Body of the "Requests and rules" section. Always kept: the oldest request
- *  without an answer and the oldest of the last two days. Then newest first
- *  until the budget is used. */
+/** Body of the "Requests and rules" section. Always kept: the newest request,
+ *  the oldest without a reply and the oldest of the last two days. Then newest
+ *  first until the budget is used. */
 export function renderRequests(input: RequestsInput): string {
   const prior = sectionBody(input.priorDoc, REQUESTS_TITLE);
   const ledger = new Map(input.ledger.map((e) => [e.msgId, e]));
-  const old = priorRequests(prior);
-  const sessionStart =
-    input.branchEntries.map(entryTs).find((t) => t > 0) ??
-    Number.POSITIVE_INFINITY;
+  const { now } = input;
+  const sameSession = priorSessionId(input.priorDoc) === input.sessionId;
+  // A broken time (a date far off cannot even be printed) counts as now.
+  const valid = (t: number): boolean => t > 0 && t <= now;
+  const timed = (r: Request): Request => (valid(r.ts) ? r : { ...r, ts: now });
+  const old = priorRequests(prior).map(timed);
+  const sessionStart = input.branchEntries.map(entryTs).find(valid) ?? now;
   // The ledger fills the gap between the previous doc and this session: a
   // message written while a compaction ran may never have become a turn.
-  const since = old.length
-    ? Math.min(sessionStart, Math.max(...old.map((r) => r.ts)))
-    : sessionStart;
+  // Without carried requests (a doc from before this section) it gives the
+  // last two days.
+  const since = Math.min(
+    sessionStart,
+    old.length ? Math.max(...old.map((r) => r.ts)) : now - START_WINDOW_MS,
+  );
   const own = [
     ...input.ledger
       .filter((e) => e.ts >= since)
@@ -193,25 +235,31 @@ export function renderRequests(input: RequestsInput): string {
           ts: e.ts,
           id: e.msgId,
           from: "a person",
-          answered: e.ackedTs != null,
+          reply:
+            old.length || e.ts >= sessionStart
+              ? "no reply recorded"
+              : "reply unknown",
           cut: e.body.length >= INSTRUCTION_BODY_CAP,
           text: stripPromptFraming(e.body),
         }),
       ),
-    ...branchRequests(input.branchEntries, ledger, input.lastFinalTs),
+    ...branchRequests(input.branchEntries, ledger).map(timed),
   ];
   const ownIds = new Set(
     own.filter((r) => r.ts >= sessionStart).map((r) => r.id),
   );
 
+  // Carried from an earlier session: a reply in this one came after it.
+  const replies = replyState(input.branchEntries, sameSession);
+  for (const r of old)
+    if (r.ts < sessionStart && replies.sincePriorDoc) r.reply = "replied";
   const byId = new Map<string, Request>();
   for (const r of [...old, ...own]) {
     const had = byId.get(r.id);
     const best = had && !had.cut && r.cut ? had : r;
     byId.set(r.id, {
       ...best,
-      answered:
-        r.answered || !!had?.answered || ledger.get(r.id)?.ackedTs != null,
+      reply: replies.of(r.id) ?? had?.reply ?? r.reply,
     });
   }
   const all = [...byId.values()]
@@ -220,20 +268,22 @@ export function renderRequests(input: RequestsInput): string {
 
   const newest = all[0];
   const pins = new Set<Request>();
-  const open = all.filter((r) => !r.answered).at(-1);
+  if (newest) pins.add(newest);
+  const open = all.filter((r) => r.reply !== "replied").at(-1);
   if (open) pins.add(open);
   const start = all.filter((r) => r.ts >= newest.ts - START_WINDOW_MS).at(-1);
   if (start) pins.add(start);
 
-  const budget = Math.floor(input.limit * REQUESTS_SHARE) - 800; // intro + marker
-  const max = Math.max(200, Math.floor(budget / 3));
+  const budget = Math.floor(input.limit * REQUESTS_SHARE) - 900; // intro + marker
   let left = budget;
   const lines: string[] = [];
   let droppedOwn = 0;
   let droppedEarlier = 0;
   for (const r of [...pins, ...all.filter((x) => !pins.has(x))]) {
-    const full = indent(censor(r.text));
-    const text = headBytes(full, max);
+    const full = indent(maskSecrets(r.text));
+    // a third each, head line included: the three pins always fit
+    const head = bytes(requestHead({ ...r, cut: true })) + 2;
+    const text = headBytes(full, Math.max(200, Math.floor(budget / 3) - head));
     const block = `${requestHead({ ...r, cut: r.cut || text !== full })}\n${text}`;
     const cost = bytes(block) + 1;
     if (!pins.has(r) && cost > left) {
@@ -247,7 +297,6 @@ export function renderRequests(input: RequestsInput): string {
 
   // Left-out counts add up over the sessions; within one session the branch
   // still has every message, so only the earlier part is carried.
-  const sameSession = priorSessionId(input.priorDoc) === input.sessionId;
   const m = prior?.match(LEFT_OUT_RE);
   const earlier =
     droppedEarlier +
@@ -308,7 +357,7 @@ export function renderEarlier(
     seen.add(t);
     const text =
       t.length > EARLIER_TEXT_MAX ? `${t.slice(0, EARLIER_TEXT_MAX)}…` : t;
-    const entry = `- ${indent(censor(text)).trimStart()}`;
+    const entry = `- ${indent(maskSecrets(text)).trimStart()}`;
     left -= bytes(entry) + 1;
     if (left < 0) {
       dropped = true;

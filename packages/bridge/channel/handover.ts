@@ -668,10 +668,10 @@ export interface DocParts {
   tags: string;
 }
 
-// The footer is the LAST tag block: quoted tags earlier in the doc must not
-// swallow the sections after them.
+// The footer is the LAST tag block, bare paths on their own lines: a quoted
+// one earlier in the doc must not swallow the sections after it.
 const TAGS_RE =
-  /<read-files>(?:(?!<read-files>)[\s\S])*?<\/read-files>\s*<modified-files>[\s\S]*?<\/modified-files>\s*$/;
+  /(?<=^|\n)<read-files>\n(?:(?!<)[^\n]*\n)*<\/read-files>\n<modified-files>\n(?:(?!<)[^\n]*\n)*<\/modified-files>\s*$/;
 
 /** Split a rendered doc into header / sections / file-tag footer. */
 export function splitDoc(doc: string): DocParts {
@@ -1015,7 +1015,7 @@ export async function buildHandover(args: BuildHandoverArgs): Promise<string> {
     priorDoc,
     sessionId: safeSessionId(ctx),
     sessionFile: safeGetSessionFile(ctx),
-    lastFinalTs,
+    now: nowMs,
     limit,
   });
   const span = preparation.messagesToSummarize.concat(

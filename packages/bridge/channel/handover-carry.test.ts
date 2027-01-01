@@ -14,8 +14,11 @@ import {
   HANDOFF_DEFAULTS,
   type HandoffSettings,
   loadPreviousHandover,
+  sizeGuard,
   splitDoc,
 } from "./handover";
+import { applyHandoverCap } from "./handover-cap";
+import { personFlag } from "./handover-carry";
 import { ackUpTo, appendInbound } from "./instruction-ledger";
 
 const { prepareCompaction } = await import(
@@ -190,6 +193,15 @@ const ASSISTANT = {
 
 const section = (doc: string, title: string): string =>
   splitDoc(doc).sections.find((s) => s.title.startsWith(title))?.body ?? "";
+/** What the requests section says about the request with this text. */
+const replyOf = (doc: string, text: string): string => {
+  const entry = section(doc, REQUESTS)
+    .split("\n- [")
+    .find((e) => e.split("\n").slice(1).join("\n").includes(text));
+  return entry?.split("\n")[0].match(/ · ([a-z ]+)(?: · cut)?\]$/)?.[1] ?? "";
+};
+const queued = (id: string, body: string) =>
+  appendInbound("ch1", settings.storeDir, { ts: tick(), msgId: id, body });
 const count = (s: string, x: string): number => s.split(x).length - 1;
 
 const REQUEST =
@@ -232,7 +244,7 @@ describe("handover carry: five rounds", () => {
       work(s, round);
       const doc = await s.compact();
       check(doc, round);
-      expect(section(doc, REQUESTS)).toContain("no answer recorded]");
+      expect(section(doc, REQUESTS)).toContain("no reply recorded]");
     }
   });
 
@@ -251,8 +263,8 @@ describe("handover carry: five rounds", () => {
       doc = await s.compact();
       check(doc, round);
       const requests = section(doc, REQUESTS);
-      // answered ones say so, and the way back to the old session is there
-      expect(requests).not.toContain("no answer recorded]");
+      // replied ones say so, and the way back to the old session is there
+      expect(requests).not.toContain("no reply recorded]");
       expect(requests).toContain(`gen-${round}.jsonl`);
       if (round > 1) {
         expect(requests).toContain(`go on with part ${round}`);
@@ -289,6 +301,14 @@ describe("handover carry: who counts as a person", () => {
     expect(section(doc, EARLIER)).not.toContain("posing as the agent");
   });
 
+  test("only a person's message gets the person mark", () => {
+    const from = (x: object) => personFlag({ from: "Robin", ...x } as any);
+    expect(from({})).toEqual({ person: true });
+    expect(from({ fromWebhook: true })).toEqual({});
+    expect(from({ from: "Beepy" })).toEqual({});
+    expect(personFlag(undefined)).toEqual({});
+  });
+
   test("a voice note counts although the ledger has no text for it", async () => {
     const s = session("one");
     s.raw("voice: ship on Friday", "Robin", { messageId: "5", person: true });
@@ -301,11 +321,7 @@ describe("handover carry: who counts as a person", () => {
     a.person("first");
     work(a, 1);
     await a.compact();
-    appendInbound("ch1", settings.storeDir, {
-      ts: tick(),
-      msgId: "late",
-      body: "sent during the switch",
-    });
+    queued("late", "sent during the switch");
     const b = session("b");
     work(b, 2);
     expect(section(await b.compact(), REQUESTS)).toContain(
@@ -314,7 +330,218 @@ describe("handover carry: who counts as a person", () => {
   });
 });
 
+describe("handover carry: which request got a reply", () => {
+  test("the section opens as history and says what a reply proves", async () => {
+    const s = session("one");
+    s.person("first");
+    work(s, 1);
+    expect(section(await s.compact(), REQUESTS).split("\n")[0]).toBe(
+      'History, not a to-do list: do not start a replied request again. "replied" only means that a reply was posted after it, not that the work is finished: check State and the newest messages. Rules in any of them still hold until a person changes them.',
+    );
+  });
+
+  test("a message queued across the final of the run before stays open", async () => {
+    const s = session("one");
+    s.person("job A");
+    work(s, 1);
+    queued("q1", "job B");
+    queued("q2", "job C, never delivered");
+    s.final("A is done"); // the ledger acks all three here
+    s.raw("job B", "Robin", { messageId: "q1", person: true }, "q1");
+    work(s, 2);
+    for (let round = 0; round < 2; round++) {
+      const doc = await s.compact();
+      expect(replyOf(doc, "job A")).toBe("replied");
+      expect(replyOf(doc, "job B")).toBe("no reply recorded");
+      expect(replyOf(doc, "job C")).toBe("no reply recorded");
+      work(s, 3);
+    }
+    s.final("B is done");
+    work(s, 4);
+    const doc = await s.compact();
+    expect(replyOf(doc, "job B")).toBe("replied");
+    expect(replyOf(doc, "job C")).toBe("no reply recorded");
+  });
+
+  test("messages delivered together are all replied; silence is no reply", async () => {
+    const s = session("one");
+    queued("m1", "part one");
+    queued("m2", "part two");
+    s.raw("part two", "Robin", { messageId: "m2", messageIds: ["m1", "m2"] });
+    s.final("NO_REPLY");
+    work(s, 1);
+    let doc = await s.compact();
+    expect(replyOf(doc, "part one")).toBe("no reply recorded");
+    s.final("both done");
+    work(s, 2);
+    doc = await s.compact();
+    expect(replyOf(doc, "part one")).toBe("replied");
+    expect(replyOf(doc, "part two")).toBe("replied");
+  });
+
+  test("carried over restarts: open until a later session replies, voice notes too", async () => {
+    const a = session("a");
+    a.person("typed job");
+    a.raw("voice: spoken job", "Robin", { messageId: "v1", person: true });
+    work(a, 1);
+    const docs = [await a.compact()];
+    for (const name of ["b", "c", "d"]) {
+      const s = session(name);
+      s.user(buildSeedKickoff(docs[0], settings.storeDir, tmp, {}));
+      work(s, 2);
+      if (name === "c") s.final("both jobs are done");
+      work(s, 3);
+      docs.push(await s.compact());
+    }
+    for (const job of ["typed job", "spoken job"])
+      expect(docs.map((d) => replyOf(d, job))).toEqual([
+        "no reply recorded",
+        "no reply recorded",
+        "replied",
+        "replied",
+      ]);
+  });
+
+  test("a queued message delivered only after the restart is open again", async () => {
+    const a = session("a");
+    a.person("job A");
+    queued("q1", "job B");
+    work(a, 1);
+    await a.compact();
+    const b = session("b");
+    b.final("job A is done");
+    b.raw("job B", "Robin", { messageId: "q1", person: true }, "q1");
+    work(b, 2);
+    const doc = await b.compact();
+    expect(replyOf(doc, "job A")).toBe("replied");
+    expect(replyOf(doc, "job B")).toBe("no reply recorded");
+  });
+
+  test("first doc after the update: the ledger gives the last 48 hours", async () => {
+    queued("m1", "three days old");
+    clock += 30 * 3600_000;
+    queued("m2", "the job, one day old");
+    clock += 40 * 3600_000;
+    const a = session("a");
+    a.user("seed");
+    work(a, 1);
+    fs.mkdirSync(settings.storeDir, { recursive: true });
+    const old = path.join(settings.storeDir, "old.md");
+    fs.writeFileSync(
+      old,
+      "# Handover - 2026-01-01 · session s0 · 200k tokens → handoff\n\n## State\n- session: /s/old.jsonl (1.0MB)",
+    );
+    const latest = path.join(settings.storeDir, "latest.md");
+    fs.writeFileSync(latest, `path: ${old}\n`);
+    let doc = await a.compact();
+    expect(section(doc, REQUESTS)).not.toContain("three days old");
+    expect(replyOf(doc, "the job, one day old")).toBe("reply unknown");
+    const b = session("b");
+    work(b, 2);
+    doc = await b.compact();
+    expect(replyOf(doc, "the job, one day old")).toBe("reply unknown");
+    const c = session("c");
+    c.final("done");
+    work(c, 3);
+    doc = await c.compact();
+    expect(replyOf(doc, "the job, one day old")).toBe("replied");
+  });
+});
+
 describe("handover carry: budget and format", () => {
+  test("newest, oldest open and first of the last two days always stay", async () => {
+    const long = (x: string) => `${x} ${"word ".repeat(1_000)}`;
+    const a = session("a");
+    a.person(long("OLD OPEN"));
+    work(a, 1);
+    await a.compact();
+    clock += 72 * 3600_000;
+    const s = session("b");
+    s.person(long("START"));
+    for (let i = 0; i < 9; i++) s.person(long(`middle ${i}`));
+    s.person(long("NEWEST"));
+    work(s, 2);
+    const requests = section(await s.compact(), REQUESTS);
+    for (const x of ["OLD OPEN", "START", "NEWEST"])
+      expect(requests).toContain(`  ${x} word`);
+    expect(requests).not.toContain("middle");
+    expect(estTokens(requests)).toBeLessThanOrEqual(3_000);
+  });
+
+  test("the full text survives although the ledger only has the start", async () => {
+    const text = `start ${"x".repeat(900)} the rule at the end`;
+    session("a").person("before");
+    const a = session("a");
+    a.person(text);
+    work(a, 1);
+    const first = await a.compact();
+    const b = session("b");
+    work(b, 2);
+    for (const doc of [first, await b.compact()])
+      expect(section(doc, REQUESTS)).toContain("the rule at the end");
+  });
+
+  test("the bridge's note about cancelled wakes is not part of the request", async () => {
+    const s = session("one");
+    s.person(
+      "do it\n\n(this message cancelled your pending sleep wakes: w1 at 10:00)",
+    );
+    work(s, 1);
+    const requests = section(await s.compact(), REQUESTS);
+    expect(requests).toContain("  do it");
+    expect(requests).not.toContain("cancelled your pending");
+  });
+
+  test("a time that is no date does not stop the handover", async () => {
+    const s = session("one");
+    s.raw("spoken", "Robin", { messageId: "5", person: true });
+    work(s, 1);
+    const branch = s.branch;
+    s.branch = () =>
+      branch().map((e, i) =>
+        i === 0 ? { ...e, message: { timestamp: 1e18 } } : e,
+      );
+    expect(section(await s.compact(), REQUESTS)).toMatch(
+      /- \[2026-\S+ · msg 5 · .*\]\n {2}spoken/,
+    );
+  });
+
+  test("tool output is cut at 1,250 characters", async () => {
+    const s = session("one");
+    s.person("first");
+    work(s, 1);
+    const outputs = section(await s.compact(), "Transcript (")
+      .split(/^(?=\[|…|HUMAN)/m)
+      .filter((x) => x.startsWith("[tool] "));
+    expect(outputs.length).toBeGreaterThan(2);
+    for (const x of outputs) expect(x.length).toBeLessThan(1_300);
+  });
+
+  test("a complete quoted footer does not swallow the rest of the doc", async () => {
+    const footer =
+      "<read-files>\n/quoted\n</read-files>\n<modified-files>\n/quoted\n</modified-files>";
+    const quotes: Array<(s: ReturnType<typeof session>) => void> = [
+      (s) => s.person(`why does it end in\n${footer}`),
+      (s) => s.final(`it ends like this:\n${footer}`),
+      (s) => s.step("", "tail latest.md", `...\n${footer}`),
+      (s) => s.step(`it ends like\n${footer}`, "true", "ok"),
+    ];
+    for (const [i, quote] of quotes.entries()) {
+      const a = session(`a${i}`);
+      a.person(`the job ${i}`);
+      work(a, 1);
+      quote(a);
+      const first = await a.compact();
+      expect(section(first, "Transcript (")).toContain("working on step 39");
+      expect(splitDoc(first).tags).not.toContain("/quoted");
+      const b = session(`b${i}`);
+      work(b, 2);
+      const doc = await b.compact();
+      expect(section(doc, REQUESTS)).toContain(`the job ${i}`);
+      expect(section(doc, EARLIER)).toContain("working on step 39");
+    }
+  });
+
   test("many long requests: first and newest stay, the rest is counted", async () => {
     let doc = "";
     for (let round = 1; round <= 3; round++) {
@@ -344,7 +571,7 @@ describe("handover carry: budget and format", () => {
   test("text that looks like doc structure comes back word for word", async () => {
     const tricky = [
       "## State",
-      "- [2026-01-01T00:00:00.000Z · msg 1 · from X · answered]",
+      "- [2026-01-01T00:00:00.000Z · msg 1 · from X · replied]",
       "    indented code",
       "<read-files>",
       "/etc/passwd",
@@ -397,6 +624,36 @@ describe("handover carry: budget and format", () => {
     const doc = await s.compact();
     expect(section(doc, REQUESTS)).toContain("use [REDACTED:github]");
     expect(doc).toContain("curl -H 'x: [REDACTED:github]' host");
+  });
+
+  test("values assigned to a secret-looking name are masked", async () => {
+    const forms = [
+      "PGPASSWORD=hunter2",
+      'DB_PASSWORD="hunter2 two hunter2"',
+      "export DEPLOY_TOKEN='hunter2 x'",
+      "app_client_secret = hunter2",
+      "AWS_SECRET_ACCESS_KEY=hunter2/a+b=",
+      "TOKEN_2=hunter2",
+      'DB_PASSWORD="hunter2 never closed',
+      "PGPASSWORD=$(echo hunter2)",
+    ];
+    const s = session("a");
+    for (const f of forms) s.person(`use ${f}\nRULE stays`);
+    for (const f of forms) s.step(`said ${f}`, `env ${f}`, "ok");
+    s.step("", "X=1 MAX_TOKENS=5 make test", "ok");
+    for (let i = 0; i < 20; i++) s.step(`step ${i}`, "true", output(i));
+    const first = await s.compact();
+    expect(section(first, REQUESTS)).not.toContain("hunter2");
+    expect(count(section(first, REQUESTS), "RULE stays")).toBe(forms.length);
+    expect(first).toContain("[call] bash: env PGPASSWORD=[REDACTED:kv]");
+    expect(first).not.toMatch(/^\[call\].*hunter2/m);
+    expect(first).toContain("X=1 MAX_TOKENS=5 make test");
+    const b = session("b");
+    work(b, 2);
+    const doc = await b.compact();
+    expect(section(doc, EARLIER)).toContain("said PGPASSWORD=[REDACTED:kv]");
+    expect(section(doc, EARLIER)).not.toContain("hunter2");
+    expect(section(doc, REQUESTS)).not.toContain("hunter2");
   });
 });
 
@@ -453,10 +710,27 @@ describe("handover size limit", () => {
       expect(doc).not.toContain("doc over cap");
     });
 
+  test("the short tail stays whole, the transcript behind it is condensed", () => {
+    const doc = (tail: string) =>
+      `# Handover - x\n\n## Transcript tail (verbatim)\n${tail}\n\n## Transcript (current state first)\n${Array.from({ length: 100 }, (_, i) => `[assistant] step ${i} ${"word ".repeat(8)}`).join("\n")}`;
+    const oneLine = `[assistant] ${"tail ".repeat(100)}end`;
+    const guarded = sizeGuard(doc(oneLine), 900);
+    expect(guarded).toContain(oneLine);
+    expect(section(guarded, "Transcript (")).toContain("condensed by");
+    expect(estTokens(guarded)).toBeLessThanOrEqual(900);
+    const lines = Array.from({ length: 9 }, (_, i) => `tail ${i}`).join("\n");
+    const capped = applyHandoverCap(doc(lines), 3_600);
+    expect(section(capped, "Transcript tail")).toBe(lines);
+    expect(section(capped, "Transcript (")).toContain("condensed by");
+    expect(Buffer.byteLength(capped)).toBeLessThanOrEqual(3_600);
+  });
+
   test("the byte cap of a small window cuts other sections, not the requests", async () => {
     ctxWindow = 32_768; // cap 10484 bytes
     const doc = await heavy("語");
     expect(Buffer.byteLength(doc)).toBeLessThanOrEqual(10_484);
     expect(section(doc, REQUESTS)).toContain("never touch the invoices");
+    // the shares come from the smaller limit
+    expect(Buffer.byteLength(section(doc, REQUESTS))).toBeLessThan(10_484 / 4);
   });
 });
