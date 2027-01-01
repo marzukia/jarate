@@ -3486,8 +3486,9 @@ describe("#315 P1 leg: buildHandover - the Last sent message field", () => {
       settings: settings({ sizeGuardTokens: 1_500 }),
       now: new Date(T0),
     });
-    // the size guard actually ran (the transcript got condensed)
-    expect(doc).toContain("… (condensed by size guard)");
+    // the doc was cut to its limit
+    expect(doc).toContain("older tool calls and outputs left out]");
+    expect(estTokens(doc)).toBeLessThanOrEqual(1_500);
     // the protected field survived the size cut, verbatim
     expect(doc).toContain(
       "## Last sent message\nSENT-OUTSIDE-TAIL the long-turn reply",

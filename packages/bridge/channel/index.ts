@@ -92,6 +92,7 @@ import {
   runSessionStartAskCheck,
   shouldHandoff,
 } from "./handover";
+import { personFlag } from "./handover-carry";
 import { drainQueuedInbound, shouldQueueForRewake } from "./idle-drain";
 import {
   armInbox,
@@ -3895,21 +3896,20 @@ export function sendToPi(
         customType: CHANNEL_MSG_TYPE,
         content: text, // LLM context: full channel-ctx + body
         display: true,
-        // TUI: title + body only; messageId/messageIds drive reply threading
+        // TUI: title + body only; messageId(s) drive reply threading
         details: {
           title,
           body: displayBody,
+          ...personFlag(inboundMsg),
           ...(messageId ? { messageId } : {}),
           ...(ids.length > 0 ? { messageIds: ids } : {}),
         },
       },
       { triggerTurn: true, deliverAs: "steer" },
     );
-    // #180: pi accepted the message — the delivery is committed. Prune
-    // the survived copy (if this was a queued re-wake) and record the
+    // #180: pi accepted the message — the delivery is committed. Prune the survived copy (if this was a queued re-wake) and record the
     // id in the delivered set (the startup history-scan dedupe). A
-    // sendMessage throw returns false BEFORE this line: the file keeps
-    // the entry, the next restart re-delivers (at-least-once).
+    // sendMessage throw returns false BEFORE this line: the file keeps the entry, the next restart re-delivers (at-least-once).
     if (messageId) {
       // #306 amnesia + #186 (F1): commit + prune the drained copy; #254: consume the recorded row (if any) at the delivery commit — by ref, a no-op for messages this process never recorded (tasks, wakes, redelivery).
       commitInbound(runtimeStateDir, channelId, messageId, text, inboundMsg);

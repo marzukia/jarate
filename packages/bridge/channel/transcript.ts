@@ -11,6 +11,7 @@ import {
   type SessionEntry,
   sessionEntryToContextMessages,
 } from "@earendil-works/pi-coding-agent";
+import { censor } from "./censor";
 import type { HandoverMessage, HandoverPreparation } from "./handover";
 
 export function msgText(m: HandoverMessage | null | undefined): string {
@@ -32,202 +33,201 @@ export function msgText(m: HandoverMessage | null | undefined): string {
 }
 
 const MSG_CAP = 4_000;
+/** Tool output is the cheapest to get again: cut hard. */
+const OUTPUT_CAP = 1_250;
+const CALL_CAP = 400;
 const TRANSCRIPT_CAP = 60_000;
+/** Shares of the cap held for the newest tool calls / outputs, so a talkative
+ *  session still shows what it was running. */
+const CALL_SHARE = 0.15;
+const OUTPUT_SHARE = 0.15;
+
+type Kind = "human" | "said" | "call" | "output";
+interface Item {
+  kind: Kind;
+  line: string;
+}
+
+/** Lines that would read as doc or transcript structure get a leading
+ *  space, so quoted text can never open a section or pose as a speaker. */
+const STRUCTURE_RE =
+  /^(?=## |HUMAN: |\[(?:assistant|tool|call|user)\] |…|<\/?(?:read|modified)-files>)/gm;
+export const inert = (s: string): string =>
+  s.replace(/\r\n?|\u2028|\u2029/g, "\n").replace(STRUCTURE_RE, " ");
 
 /**
- * Serialize the transcript for the doc (RCA F2 — pi-compaction-lossy-rca.md
- * §5). The old code walked the span oldest→newest and cut at
- * TRANSCRIPT_CAP, silently dropping the NEWEST work — the very state the
- * session was in at compaction. The doc must always contain the current
- * state, so:
+ * Serialize the transcript for the doc. Layout (RCA F2, #291): pi-prep's
+ * KEPT TAIL first (the restart drops it from pi's context, so the doc is its
+ * only copy), then the older span, each chronological.
  *
- *   1. pi-prep's KEPT TAIL (entries at/after firstKeptEntryId — see
- *      keptTailMessages) is serialized first, in full, chronological. The
- *      restart drops it from pi's context (pi boots from the LLM summary),
- *      so this doc is the only surviving copy of it.
- *   2. The older span (messagesToSummarize + turnPrefixMessages) then fills
- *      the remaining TRANSCRIPT_CAP, walking newest→oldest. The kept subset
- *      renders chronological, with a marker where the oldest messages were
- *      dropped.
- *
- * #291: capture THROUGH the last completed turn. The turn's anchor is the
- * NEWEST user line in the capture range (span then tail, chronological);
- * the turn = the anchor + everything after it. The turn always survives
- * the cap: if it alone overflows, keep the anchor + the NEWEST lines that
- * fit (the middle is dropped with a marker — never the turn's start or its
- * end). Pre-turn content fills the remainder, newest first. A mid-turn
- * capture boundary (isSplitTurn) gets an explicit marker instead of a
- * silent truncation.
- *
- * Each message is still capped at MSG_CAP.
+ * What fits is chosen by worth, not only by age: the last human line always,
+ * then a small share of the newest tool calls and outputs, then everything
+ * people and the agent SAID, newest first, then more calls and outputs.
+ * Every gap gets a marker; a capture boundary inside a turn too.
  */
 export function serializeTranscript(
   p: HandoverPreparation,
   keptTail: HandoverMessage[] = [],
+  cap: number = TRANSCRIPT_CAP,
 ): string {
-  const span = [
+  const spanItems = [
     ...(p.messagesToSummarize ?? []),
     ...(p.turnPrefixMessages ?? []),
-  ];
+  ].flatMap(transcriptItems);
+  const items = [...spanItems, ...keptTail.flatMap(transcriptItems)];
+  const spanLen = spanItems.length;
+  const anchor = items.map((x) => x.kind).lastIndexOf("human");
 
-  const allTail = keptTail
-    .map(formatTranscriptLine)
-    .filter((l): l is string => l != null);
-  const allSpan = span
-    .map(formatTranscriptLine)
-    .filter((l): l is string => l != null);
-  const size = (ls: string[]): number =>
-    ls.reduce((n, l) => n + l.length + 1, 0);
-
-  // The last completed turn: anchor = the newest user line in the capture
-  // range; the turn = anchor + everything after it. The tail is entirely
-  // newer than the span, so the anchor is in the tail when the tail has a
-  // user line, else in the span, else there is no turn to protect.
-  const range = [...allSpan, ...allTail];
-  let anchor = -1;
-  for (let i = range.length - 1; i >= 0; i--) {
-    if (range[i].startsWith("HUMAN: [user] ")) {
-      anchor = i;
-      break;
+  const kept = new Set<number>();
+  let total = 0;
+  const fill = (kinds: Kind[], max: number): void => {
+    for (let i = items.length - 1; i >= 0; i--) {
+      if (kept.has(i) || !kinds.includes(items[i].kind)) continue;
+      const cost = items[i].line.length + 1;
+      if (total + cost > max) return;
+      total += cost;
+      kept.add(i);
     }
-  }
-
-  // Split the capture into the last turn (protected) and the pre-turn
-  // remainder (fills what's left, newest first).
-  let turnTail: string[] = [];
-  let turnSpan: string[] = [];
-  let preTail: string[] = [];
-  let preSpan: string[] = [];
-  let midTurnDropped = 0;
+  };
   if (anchor >= 0) {
-    if (anchor < allSpan.length) {
-      // anchor in the span: the turn = span[anchor..] + the WHOLE tail.
-      turnSpan = allSpan.slice(anchor);
-      turnTail = allTail;
-      preSpan = allSpan.slice(0, anchor);
-    } else {
-      // anchor in the tail: the turn = tail[anchor..]; the span is
-      // entirely pre-turn.
-      const a = anchor - allSpan.length;
-      turnTail = allTail.slice(a);
-      preTail = allTail.slice(0, a);
-      preSpan = allSpan;
-    }
-    if (size([...turnSpan, ...turnTail]) > TRANSCRIPT_CAP) {
-      // The turn alone overflows: keep the anchor + the NEWEST turn lines
-      // fitting the rest of the cap (newest tail first, then the span
-      // after the anchor). The middle is dropped, marked, never the
-      // turn's start or its end.
-      const anchorInTail = anchor >= allSpan.length;
-      const anchorLine = anchorInTail ? turnTail[0] : turnSpan[0];
-      let budget = TRANSCRIPT_CAP - (anchorLine.length + 1);
-      const keptTail: string[] = [];
-      // the tail loop skips the anchor when the anchor sits in the tail
-      for (let i = turnTail.length - 1; i >= (anchorInTail ? 1 : 0); i--) {
-        const cost = turnTail[i].length + 1;
-        if (budget - cost < 0) break;
-        budget -= cost;
-        keptTail.push(turnTail[i]);
-      }
-      const keptSpan: string[] = [];
-      for (let i = turnSpan.length - 1; i >= 1; i--) {
-        const cost = turnSpan[i].length + 1;
-        if (budget - cost < 0) break;
-        budget -= cost;
-        keptSpan.push(turnSpan[i]);
-      }
-      midTurnDropped =
-        turnSpan.length +
-        turnTail.length -
-        1 -
-        keptTail.length -
-        keptSpan.length;
-      turnTail = anchorInTail
-        ? [anchorLine, ...keptTail.reverse()]
-        : keptTail.reverse();
-      turnSpan = anchorInTail ? [] : [anchorLine, ...keptSpan.reverse()];
-    }
-  } else {
-    preTail = allTail;
-    preSpan = allSpan;
+    if (items[anchor].line.length > cap / 4)
+      items[anchor].line = `${items[anchor].line.slice(0, cap / 4)}…`;
+    total += items[anchor].line.length + 1;
+    kept.add(anchor);
   }
+  fill(["call"], total + cap * CALL_SHARE);
+  fill(["output"], total + cap * OUTPUT_SHARE);
+  fill(["human", "said"], cap);
+  fill(["call"], cap);
+  fill(["output"], cap);
 
-  // Pre-turn remainder: newest first, filling the cap after the turn.
-  let total = size(turnTail) + size(turnSpan);
-  const preTailKept: string[] = [];
-  let preTailTruncated = false;
-  for (let i = preTail.length - 1; i >= 0; i--) {
-    const cost = preTail[i].length + 1;
-    if (total + cost > TRANSCRIPT_CAP) {
-      preTailTruncated = true;
-      break;
-    }
-    total += cost;
-    preTailKept.push(preTail[i]);
-  }
-  const preSpanKept: string[] = [];
-  let preSpanTruncated = false;
-  for (let i = preSpan.length - 1; i >= 0; i--) {
-    const cost = preSpan[i].length + 1;
-    if (total + cost > TRANSCRIPT_CAP) {
-      preSpanTruncated = true;
-      break;
-    }
-    total += cost;
-    preSpanKept.push(preSpan[i]);
-  }
-  preTailKept.reverse(); // render chronological in the doc
-  preSpanKept.reverse();
+  // The last turn (anchor + everything after it) has one marker for its
+  // gaps; before it, lost words and lost tool lines are told apart.
+  const dropped = (from: number, to: number, kinds?: Kind[]): number => {
+    let n = 0;
+    for (let i = from; i < to; i++)
+      if (!kept.has(i) && (!kinds || kinds.includes(items[i].kind))) n++;
+    return n;
+  };
+  const turnStart = anchor >= 0 ? anchor : items.length;
+  const midTurn = dropped(turnStart, items.length);
+  const midTurnLine = `…[mid-turn truncated: ${midTurn} entries dropped from the middle of the last turn]`;
+  const toolsLost = (from: number, to: number): string[] => {
+    const n = dropped(from, to, ["call", "output"]);
+    return n > 0 ? [`…[${n} older tool calls and outputs left out]`] : [];
+  };
+  const lines = (from: number, to: number): string[] =>
+    items
+      .slice(from, to)
+      .flatMap((x, i) => (kept.has(from + i) ? [x.line] : []));
 
   const out: string[] = [];
-  const tailSection = [...preTailKept, ...turnTail]; // chronological
-  if (tailSection.length > 0) {
-    if (preTailTruncated)
-      out.push(
-        `…[kept tail truncated: ${preTail.length - preTailKept.length} oldest kept entries dropped]`,
-      );
-    if (midTurnDropped > 0 && anchor >= allSpan.length)
-      out.push(
-        `…[mid-turn truncated: ${midTurnDropped} entries dropped from the middle of the last turn]`,
-      );
-    out.push(...tailSection);
+  const tail = lines(spanLen, items.length);
+  if (tail.length > 0) {
+    const preEnd = Math.max(spanLen, turnStart);
+    const lost = dropped(spanLen, preEnd, ["human", "said"]);
+    if (lost > 0)
+      out.push(`…[kept tail truncated: ${lost} oldest kept entries dropped]`);
+    out.push(...toolsLost(spanLen, preEnd));
+    if (midTurn > 0 && anchor >= spanLen) out.push(midTurnLine);
+    out.push(...tail);
   }
-  const spanSection = [...preSpanKept, ...turnSpan]; // chronological
-  if (spanSection.length > 0) {
-    if (tailSection.length > 0) {
+  const span = lines(0, spanLen);
+  if (span.length > 0) {
+    if (tail.length > 0) {
       if (p.isSplitTurn)
         out.push(
           "…[mid-turn at compact: the capture boundary splits the last turn - its user turn is in the older span below, its continuation in the kept tail above]",
         );
-      out.push("…[older span]");
+      out.push(OLDER_SPAN);
     }
-    if (preSpanTruncated) out.push("…[transcript truncated]");
-    if (midTurnDropped > 0 && anchor < allSpan.length)
-      out.push(
-        `…[mid-turn truncated: ${midTurnDropped} entries dropped from the middle of the last turn]`,
-      );
-    out.push(...spanSection);
+    const preEnd = Math.min(spanLen, turnStart);
+    if (dropped(0, preEnd, ["human", "said"]) > 0)
+      out.push("…[transcript truncated]");
+    out.push(...toolsLost(0, preEnd));
+    if (midTurn > 0 && anchor >= 0 && anchor < spanLen) out.push(midTurnLine);
+    out.push(...span);
   }
   return out.join("\n");
 }
 
-/** One transcript line: `[role] body`, per-message capped. Human turns
- *  (the user role) carry the stable `HUMAN: ` prefix (#380 I4: the size
- *  guard's condense never drops a HUMAN line). null = none. */
-function formatTranscriptLine(
-  m: HandoverMessage | null | undefined,
-): string | null {
+const OLDER_SPAN = "…[older span]";
+
+const cut = (s: string, max: number): string =>
+  s.length > max ? `${s.slice(0, max)}\n…[truncated]` : s;
+
+/** An inbound's channel-ctx block is a fixed prompt of about 2,000
+ *  characters: only the sender and the message id are worth keeping. */
+function dropFraming(s: string): string {
+  return s
+    .replace(/<todo-board>[\s\S]*?<\/todo-board>\s*/g, "")
+    .replace(/<channel-ctx[\s\S]*?<\/channel-ctx>\s*/g, (block) => {
+      const attrs = block.split("\n", 1)[0];
+      const from = attrs.match(/\b(?:sender|from)="([^"]*)"/)?.[1];
+      const id = attrs.match(/\bmsgId="([^"]*)"/)?.[1];
+      return `(from ${from ?? "unknown"}${id ? `, msg ${id}` : ""}) `;
+    });
+}
+
+/** A tool call as `name: input`. The input can hold a token the chat never
+ *  showed, so it goes through the same censor as a posted tool line. */
+function callText(b: { name?: unknown; arguments?: unknown }): string {
+  const a = (b.arguments ?? {}) as Record<string, unknown>;
+  const input = typeof a.command === "string" ? a.command : JSON.stringify(a);
+  const text = censor(`${String(b.name ?? "tool")}: ${input}`);
+  return text.length > CALL_CAP ? `${text.slice(0, CALL_CAP)}…` : text;
+}
+
+/** Transcript lines of one message: `[role] body`, per-message capped. Human
+ *  turns (the user role) carry the stable `HUMAN: ` prefix (#380 I4: the size
+ *  guard's condense never drops a HUMAN line). An assistant message gives its
+ *  text and one `[call]` line per tool call. */
+function transcriptItems(m: HandoverMessage | null | undefined): Item[] {
   const text = msgText(m).trim();
-  if (!text) return null;
-  const role =
-    m?.role === "assistant"
-      ? "assistant"
-      : m?.role === "toolResult"
-        ? "tool"
-        : "user";
-  let body = text;
-  if (body.length > MSG_CAP) body = `${body.slice(0, MSG_CAP)}\n…[truncated]`;
-  return role === "user" ? `HUMAN: [user] ${body}` : `[${role}] ${body}`;
+  const out: Item[] = [];
+  const add = (kind: Kind, prefix: string, body: string): void => {
+    if (body) out.push({ kind, line: `${prefix} ${body}` });
+  };
+  if (m?.role === "assistant") {
+    add("said", "[assistant]", saidText(text));
+    for (const b of Array.isArray(m.content) ? m.content : [])
+      if (b?.type === "toolCall") add("call", "[call]", inert(callText(b)));
+  } else if (m?.role === "toolResult")
+    add("output", "[tool]", cut(inert(text), OUTPUT_CAP));
+  else
+    add(
+      "human",
+      "HUMAN: [user]",
+      cut(inert(dropFraming(text).trim()), MSG_CAP),
+    );
+  return out;
+}
+
+const saidText = (text: string): string => cut(inert(text), MSG_CAP);
+
+/** The agent's own texts as the transcript prints them, in order. */
+export const saidTexts = (messages: HandoverMessage[]): string[] =>
+  messages
+    .filter((m) => m?.role === "assistant")
+    .map((m) => saidText(msgText(m).trim()))
+    .filter(Boolean);
+
+/** Read the agent's texts back out of a printed transcript, oldest first. */
+export function parseTranscriptSaid(body: string): string[] {
+  const parts: string[][] = [[], []]; // kept tail (newer), older span
+  let part = parts[0];
+  let open = false;
+  for (const line of body.split("\n")) {
+    if (line === OLDER_SPAN) part = parts[1];
+    if (line.startsWith("[assistant] ")) {
+      part.push(line.slice("[assistant] ".length));
+      open = true;
+    } else if (line === "…[truncated]") {
+      if (open) part[part.length - 1] += `\n${line}`;
+    } else if (/^(?:HUMAN: |\[(?:tool|call)\] |…)/.test(line)) open = false;
+    else if (open) part[part.length - 1] += `\n${line}`;
+  }
+  return [...parts[1], ...parts[0]];
 }
 
 /**

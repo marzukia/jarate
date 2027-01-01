@@ -18,11 +18,13 @@
  *
  * If the doc still exceeds the cap: the transcript condense is a
  * fixed-point (a 2-content-line body), so the oldest operator
- * instructions are dropped one by one; the last resort is a
- * structurally valid doc carrying the `… doc over cap` marker.
+ * instructions are dropped one by one, then fitDoc cuts the long
+ * sections; the last resort is a structurally valid doc carrying the
+ * `… doc over cap` marker. "Requests and rules" is never cut here.
  * Property (tested): the doc written to disk <= MAX_HANDOVER_BYTES.
  */
 import { assembleDoc, condenseBody, splitDoc } from "./handover";
+import { fitDoc } from "./handover-guard";
 
 /** Max operator-instruction entries (the 12 newest). */
 export const HANDOVER_OPS_MAX_ENTRIES = 12;
@@ -106,7 +108,10 @@ export function applyHandoverCap(doc: string, capBytes: number): string {
       s.body = capOpsSection(s.body);
     else if (s.title === "State") s.body = capStateSection(s.body);
   }
-  const transcript = parts.sections.find((s) => s.title.includes("Transcript"));
+  // "Transcript tail" comes first in the doc and is short: not that one.
+  const transcript = parts.sections.find(
+    (s) => s.title.includes("Transcript") && !s.title.includes("tail"),
+  );
   // The transcript takes the remaining budget: condense (the existing
   // deterministic pass, human lines preserved) until the whole doc
   // fits or the condense hits its fixed point.
@@ -130,12 +135,16 @@ export function applyHandoverCap(doc: string, capBytes: number): string {
   ) {
     ops.body = ops.body.split("\n").slice(1).join("\n");
   }
-  if (bytes(assembleDoc(parts)) <= capBytes) return assembleDoc(parts);
+  const fitted = fitDoc(assembleDoc(parts), capBytes, bytes);
+  if (bytes(fitted) <= capBytes) return fitted;
   // Last resort: a structurally valid doc (header + parseable sections,
-  // no file tags) with the over-cap marker.
+  // no file tags) with the over-cap marker. The requests stay.
   return [
     parts.header,
     `## Operator instructions (recent)\n${HANDOVER_OVER_CAP_MARKER}`,
+    ...parts.sections
+      .filter((s) => s.title.startsWith("Requests and rules"))
+      .map((s) => `## ${s.title}\n${s.body}`),
     `## State\n${HANDOVER_OVER_CAP_MARKER}`,
   ].join("\n\n");
 }

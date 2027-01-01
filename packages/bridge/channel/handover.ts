@@ -8,8 +8,8 @@
  *
  * The doc is a deterministic template (NO LLM call): the raw transcript span (current state first) + References, State, Last user asks and Last sent message extracted from the session, plus <read-files>/<modified-files> tags → deterministic, CUMULATIVE: prior doc tags ∪ current span fileOps (review F9). /compact operator focus instructions are rendered as ONE line in the State section (absent when none passed).
  *
- * Cumulative: the prior doc (latest.md pointer) is the base (F6), so
- * context compaction never shrinks the doc — it only retires done work.
+ * Carried from the prior doc (latest.md pointer): file tags, and through
+ * handover-carry.ts people's requests and the agent's earlier messages.
  * The doc is written to <storeDir>/<YYYYMMDD-HHMM>-<slug>.md BEFORE
  * compaction returns; on disk before the compact is the failure-handling
  * invariant (doc already on disk → restart picks it up in PR2).
@@ -30,6 +30,13 @@ import {
 } from "./discord";
 import { fmtTokensLC } from "./format";
 import { applyHandoverCap } from "./handover-cap";
+import {
+  EARLIER_TITLE,
+  REQUESTS_TITLE,
+  renderEarlier,
+  renderRequests,
+} from "./handover-carry";
+import { fitDoc, sizeGuard } from "./handover-guard";
 import { prependTailSection } from "./handover-tail";
 import {
   docGateCheck,
@@ -57,7 +64,13 @@ import { sanitizeUnknownValue } from "./sanitize";
 import { compactionLoopCapBytes } from "./size-caps";
 import { formatTaskLine, loadTasks } from "./tasks";
 import { boardDocText, defaultHome, loadBoard, renderBoard } from "./todos";
-import { keptTailMessages, msgText, serializeTranscript } from "./transcript";
+import {
+  inert,
+  keptTailMessages,
+  msgText,
+  saidTexts,
+  serializeTranscript,
+} from "./transcript";
 import {
   type ChannelConfig,
   getDefaultChannel,
@@ -65,6 +78,7 @@ import {
 } from "./types";
 
 // re-exported for the tests + existing importers
+export { condenseBody, sizeGuard } from "./handover-guard";
 export {
   keptTailMessages,
   msgText,
@@ -160,6 +174,9 @@ export interface ParsedState {
   /** #380: in-window instruction-ledger lines (`ts | msgId | body`,
    *  unacked first) — the "Operator instructions (recent)" section body. */
   operatorInstructions: string[];
+  /** Bodies of the two carried sections (handover-carry.ts). */
+  requests?: string;
+  earlierMessages?: string;
 }
 
 /** Context inputs extractDeterministic needs from the live ctx. */
@@ -651,8 +668,10 @@ export interface DocParts {
   tags: string;
 }
 
+// The footer is the LAST tag block: quoted tags earlier in the doc must not
+// swallow the sections after them.
 const TAGS_RE =
-  /<read-files>[\s\S]*?<\/read-files>\s*<modified-files>[\s\S]*?<\/modified-files>\s*$/;
+  /<read-files>(?:(?!<read-files>)[\s\S])*?<\/read-files>\s*<modified-files>[\s\S]*?<\/modified-files>\s*$/;
 
 /** Split a rendered doc into header / sections / file-tag footer. */
 export function splitDoc(doc: string): DocParts {
@@ -668,7 +687,14 @@ export function splitDoc(doc: string): DocParts {
     // #134: every guarded doc rendered "## ## X" headers).
     return {
       title: line.replace(/^## /, "").trim(),
-      body: nl === -1 ? "" : c.slice(nl + 1).trim(),
+      // keep a leading space: it is what makes a quoted heading inert
+      body:
+        nl === -1
+          ? ""
+          : c
+              .slice(nl + 1)
+              .replace(/^\n+/, "")
+              .trimEnd(),
     };
   });
   return { header: (chunks[0] ?? "").trimEnd(), sections, tags };
@@ -679,91 +705,6 @@ export function assembleDoc(parts: DocParts): string {
   for (const s of parts.sections) out.push(`## ${s.title}\n${s.body}`);
   if (parts.tags) out.push(parts.tags.trimEnd());
   return out.join("\n\n");
-}
-
-/** Never condensed: the sections that must survive any size cut. */
-const GUARD_PROTECTED = [
-  "In-flight",
-  "References",
-  "Gotchas",
-  "State (machine)",
-  "Operator instructions",
-  "user asks",
-  "sent message",
-];
-/** Condense order: retired/cheap-to-lose content first. Transcript is LAST
- *  (B2, polish sweep): it is the raw conversation content, not prose
- *  metadata - only the actual exchange gets condensed, and only after
- *  every LLM section is already at its 40% floor. */
-const GUARD_CONDENSE_ORDER = [
-  "Done",
-  "Open follow-ups",
-  "Blockers",
-  "Decisions & Rationale",
-  "Mission",
-  "Transcript",
-];
-
-const CONDENSE_MARKER = "… (condensed by size guard)";
-
-// #380 (I4): human turn lines carry a stable "HUMAN:" role prefix
-// (transcript.ts formatTranscriptLine). The size cut NEVER drops a human
-// line: the cut applies to non-human lines only; a human line that alone
-// exceeds the budget is TRUNCATED (the 200-char head rule), not dropped.
-const HUMAN_LINE_PREFIX = "HUMAN: ";
-
-// #306: the Transcript section is current-state-first (transcript.ts:
-// serializeTranscript renders the newest span at the top and the oldest
-// task framing at the bottom) — keep BOTH ends and condense the middle.
-// Head lines are truncated (newest work, cheap to summarize); tail lines
-// are kept whole (the active-task framing must survive). Repeated passes
-// converge: an existing marker is stripped before re-cutting, and a
-// 2-content-line body is the fixed point (idempotent).
-export function condenseBody(body: string): string {
-  const lines = body.split("\n");
-  if (lines.length <= 2) return body;
-  const content = lines.filter((l) => l !== CONDENSE_MARKER);
-  if (content.length <= 2) return body;
-  const human = content.filter((l) => l.startsWith(HUMAN_LINE_PREFIX));
-  const rest = content.filter((l) => !l.startsWith(HUMAN_LINE_PREFIX));
-  const trunc = (l: string) => (l.length > 200 ? `${l.slice(0, 197)}...` : l);
-  const keep = Math.max(2, Math.floor(rest.length * 0.4));
-  const headKeep = Math.max(1, Math.floor(keep / 2));
-  const tailKeep = Math.max(0, keep - headKeep);
-  if (headKeep + tailKeep >= rest.length) {
-    // Nothing to cut among the non-human lines: human lines stay whole
-    // (the truncation applies only when a cut actually happens).
-    return body;
-  }
-  const head = rest.slice(0, headKeep).map(trunc);
-  const tail = tailKeep > 0 ? rest.slice(-tailKeep) : [];
-  // #380: human lines are never dropped — kept (truncated to the 200-char
-  // cap when alone over budget) between the marker and the tail.
-  return [...head, CONDENSE_MARKER, ...human.map(trunc), ...tail].join("\n");
-}
-
-/** Cap the doc at maxTokens (default 12k). Deterministic sections and the
- *  protected prose sections are never touched first: condense
- *  Done → Follow-ups → Blockers → Decisions → Mission, one section per
- *  pass until under budget. Idempotent under repeated passes. */
-export function sizeGuard(
-  doc: string,
-  maxTokens: number = HANDOFF_DEFAULTS.sizeGuardTokens,
-): string {
-  if (estTokens(doc) <= maxTokens) return doc;
-  const parts = splitDoc(doc);
-  const isProtected = (t: string) => GUARD_PROTECTED.some((p) => t.includes(p));
-  for (let pass = 0; pass < 200; pass++) {
-    if (estTokens(assembleDoc(parts)) <= maxTokens) break;
-    const target = GUARD_CONDENSE_ORDER.map((name) =>
-      parts.sections.find(
-        (s) => s.title.includes(name) && !isProtected(s.title),
-      ),
-    ).find((s) => s && s.body.length > 80);
-    if (!target) break;
-    target.body = condenseBody(target.body);
-  }
-  return assembleDoc(parts);
 }
 
 // ─── Store ─────────────────────────────────────────────────────────────────
@@ -1006,17 +947,24 @@ export function renderDeterministic(
     // in pi's compaction context (the Polly school-comparison/WoW replay).
     `## Operator instructions (recent)\n${
       state.operatorInstructions.length
-        ? state.operatorInstructions.join("\n")
+        ? inert(state.operatorInstructions.join("\n"))
         : "(none)"
     }`,
-    `## Last user asks\n${renderLastAsks(state)}`,
-    `## State\n${renderState(state)}`,
+    `## Last user asks\n${inert(renderLastAsks(state))}`,
+    `## ${REQUESTS_TITLE}\n${or(state.requests ?? "")}`,
+    `## State\n${inert(renderState(state))}`,
     `## References\n${renderReferences(state)}`,
     `## Transcript (current state first)\n${or(transcript)}`,
-    `## Last sent message\n${or(state.lastSent)}`,
+    ...(state.earlierMessages
+      ? [`## ${EARLIER_TITLE}\n${state.earlierMessages}`]
+      : []),
+    `## Last sent message\n${inert(or(state.lastSent))}`,
     renderFileTags(state),
   ].join("\n\n");
 }
+
+/** Chars kept free for the gap markers and the audit tags added last. */
+const DOC_RESERVE = 400;
 
 /** Build the handover doc: deterministic extraction (pure) →
  *  renderDeterministic → sizeGuard → write to the store. NO LLM call.
@@ -1041,10 +989,7 @@ export async function buildHandover(args: BuildHandoverArgs): Promise<string> {
   if (focus) state.operatorFocus = focus;
   const now = args.now ?? new Date();
   const header = buildHeader(now, safeSessionId(ctx), preparation.tokensBefore);
-  const transcript = serializeTranscript(
-    preparation,
-    keptTailMessages(preparation, branchEntries),
-  );
+  const keptTail = keptTailMessages(preparation, branchEntries);
   // #380 (I1 → doc): merge the in-window instruction-ledger lines (the
   // channel truth; a message queued during the compaction window never
   // became a session turn but IS in the ledger) into the "Operator
@@ -1060,14 +1005,51 @@ export async function buildHandover(args: BuildHandoverArgs): Promise<string> {
     .filter((e) => e.ackedTs == null)
     .concat(ledgerWindow.filter((e) => e.ackedTs != null))
     .map(formatEntryLine);
-  let doc = renderDeterministic(state, transcript, header);
-  // jarate#396: the verbatim transcript tail at the TOP of the doc
-  // (current-state-first); the size guard below may condense it.
-  doc = prependTailSection(doc, transcript, ctx.cwd);
-  doc = sizeGuard(doc, settings.sizeGuardTokens);
   // #384 guard C: the write-time cap (K_bytes) + per-section budgets.
   const cap = compactionLoopCapBytes(safeContextUsage(ctx)?.contextWindow);
-  doc = applyHandoverCap(doc, cap);
+  const limit = Math.min(settings.sizeGuardTokens * 4, cap);
+  const lastFinalTs = lastFinalAssistantTs(branchEntries);
+  state.requests = renderRequests({
+    branchEntries,
+    ledger: inWindowEntries(0, nowMs, settings.storeDir),
+    priorDoc,
+    sessionId: safeSessionId(ctx),
+    sessionFile: safeGetSessionFile(ctx),
+    lastFinalTs,
+    limit,
+  });
+  const span = preparation.messagesToSummarize.concat(
+    preparation.turnPrefixMessages,
+  );
+  state.earlierMessages = renderEarlier(
+    priorDoc,
+    saidTexts(span.concat(keptTail)),
+    limit,
+  );
+  // The transcript gets the room the other sections leave, at least a fifth
+  // of the doc. jarate#396: the verbatim tail goes right before it.
+  const rest = fitDoc(
+    prependTailSection(
+      renderDeterministic(state, "", header),
+      serializeTranscript(preparation, keptTail),
+      ctx.cwd,
+    ),
+    limit * 0.8,
+  );
+  const parts = splitDoc(rest);
+  const slot = parts.sections.find((x) => x.title.startsWith("Transcript ("));
+  let room = limit - rest.length - DOC_RESERVE * 2;
+  let doc = rest;
+  // The second limit counts bytes: text in other scripts needs another try.
+  for (let over = 1, i = 0; slot && over > 0 && i < 4; i++) {
+    room = Math.max(DOC_RESERVE, room);
+    slot.body = serializeTranscript(preparation, keptTail, room) || NONE;
+    doc = assembleDoc(parts);
+    over = Buffer.byteLength(doc) - (cap - DOC_RESERVE);
+    room -= Math.ceil((over * slot.body.length) / Buffer.byteLength(slot.body));
+  }
+  doc = sizeGuard(doc, settings.sizeGuardTokens - DOC_RESERVE / 4);
+  doc = applyHandoverCap(doc, cap - DOC_RESERVE);
   // #380: doc-write gate (deterministic; replaces the warn-only #315
   // transcript-vs-transcript self-check, which counted the transcript
   // against itself and could never see a message that never became a
@@ -1077,11 +1059,7 @@ export async function buildHandover(args: BuildHandoverArgs): Promise<string> {
   // last final assistant ts (the #344 spec, verbatim). Fail = the
   // INCOMPLETE-ASKS tag (kept, audit surface) + docGateFailed(doc) = true
   // (the write is marked incomplete).
-  const gate = docGateCheck(
-    doc,
-    ledgerWindow,
-    lastFinalAssistantTs(branchEntries),
-  );
+  const gate = docGateCheck(doc, ledgerWindow, lastFinalTs);
   if (gate.fail) {
     console.warn(
       `[handover] INCOMPLETE-ASKS: ${gate.reason} (doc-write gate, issue #380)`,
