@@ -547,14 +547,18 @@ describe("handover carry: budget and format", () => {
   test("the transcript keeps the sender and room for the newest commands", async () => {
     const s = session("one");
     for (let i = 0; i < 60; i++)
-      s.step(`${i} ${"talk ".repeat(300)}`, `run ${i}`, output(i));
+      s.step(
+        `${i} ${"talk ".repeat(300)}`,
+        `run ${i} ${"arg ".repeat(75)}`,
+        output(i),
+      );
     const id = s.person("who asked this");
     const transcript = section(await s.compact(), "Transcript (");
     expect(transcript).toContain(
       `HUMAN: [user] (from Robin, msg ${id}) who asked this`,
     );
     expect(transcript).toContain("[call] bash: run 59");
-    expect(count(transcript, "[call] bash: run ")).toBeGreaterThan(30);
+    expect(count(transcript, "[call] bash: run ")).toBeGreaterThan(9);
   });
 
   test("a heading in a State line does not open a section", async () => {
