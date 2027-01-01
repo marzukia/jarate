@@ -28,6 +28,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  jest.useRealTimers(); // bun runs all files in one process: fake timers leak
   jest.restoreAllMocks();
   clearFreshWindowDrainsForTest();
   clearAllCompacting();
